@@ -156,6 +156,7 @@ class MainActivity : ComponentActivity() {
                                             onSubmitCorrectCharacter = viewModel::submitCorrectCharacterFromGuess,
                                             onGenerateAiPortrait = viewModel::generateAiPortraitForCurrentGuess,
                                             onShowInternetPhoto = viewModel::showInternetPhotoForCurrentGuess,
+                                            onImageLoadError = viewModel::onImageLoadFailed,
                                             onExitToHome = viewModel::returnToHome
                                         )
                                     }
@@ -166,6 +167,7 @@ class MainActivity : ComponentActivity() {
                                             imageState = state.imageState,
                                             totalWins = state.totalWins,
                                             onPlayAgain = viewModel::startNewGame,
+                                            onImageLoadError = viewModel::onImageLoadFailed,
                                             onBackHome = viewModel::returnToHome
                                         )
                                     }

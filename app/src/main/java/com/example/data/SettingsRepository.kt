@@ -21,8 +21,9 @@ const val DEFAULT_CUSTOM_GEMINI_MODEL = "gemini-3.8-flash"
 
 val CUSTOM_GEMINI_MODEL_PRESETS = listOf(
     "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen"
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro"
 )
 
 fun normalizeGeminiModelId(rawModel: String?): String {
@@ -30,12 +31,10 @@ fun normalizeGeminiModelId(rawModel: String?): String {
     if (cleaned.isBlank()) return DEFAULT_CUSTOM_GEMINI_MODEL
     val lower = cleaned.lowercase()
     return when {
-        lower == "gemini-2.5-flash-lite" -> "gemini-3.5-flash-lite"
-        lower == "gemini-2.5-pro" -> "gemini-4-hydrogen"
         lower.startsWith("gemini-1.") ||
             lower.startsWith("gemini-2.0") ||
-            lower.startsWith("gemini-2.5") ||
-            lower == "gemini-pro" -> DEFAULT_CUSTOM_GEMINI_MODEL
+            lower == "gemini-pro" ||
+            lower == "gemini-pro-vision" -> DEFAULT_CUSTOM_GEMINI_MODEL
         else -> cleaned
     }
 }
@@ -44,6 +43,7 @@ data class AppSettings(
     val useCustomApiKey: Boolean = false,
     val customApiKey: String = "",
     val customModelName: String = DEFAULT_CUSTOM_GEMINI_MODEL,
+    val availableCustomModels: List<String> = emptyList(),
     val turboMode: Boolean = true,
     val accuracyThreshold: Int = 97,
     val maxQuestions: Int = 0,
@@ -61,6 +61,7 @@ class SettingsRepository(private val context: Context) {
         val USE_CUSTOM_API_KEY = booleanPreferencesKey("use_custom_api_key")
         val CUSTOM_API_KEY = stringPreferencesKey("custom_api_key")
         val CUSTOM_MODEL_NAME = stringPreferencesKey("custom_model_name")
+        val AVAILABLE_CUSTOM_MODELS = stringPreferencesKey("available_custom_models")
         val TURBO_MODE = booleanPreferencesKey("turbo_mode")
         val ACCURACY_THRESHOLD = intPreferencesKey("accuracy_threshold")
         val MAX_QUESTIONS = intPreferencesKey("max_questions")
@@ -80,10 +81,15 @@ class SettingsRepository(private val context: Context) {
         val learnedList = learnedRaw.split("\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        val availableModelsRaw = prefs[Keys.AVAILABLE_CUSTOM_MODELS].orEmpty()
+        val availableModelsList = availableModelsRaw.split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
         AppSettings(
             useCustomApiKey = prefs[Keys.USE_CUSTOM_API_KEY] ?: false,
             customApiKey = prefs[Keys.CUSTOM_API_KEY] ?: "",
             customModelName = normalizeGeminiModelId(prefs[Keys.CUSTOM_MODEL_NAME]),
+            availableCustomModels = availableModelsList,
             turboMode = prefs[Keys.TURBO_MODE] ?: true,
             accuracyThreshold = (prefs[Keys.ACCURACY_THRESHOLD] ?: 97).coerceIn(85, 100),
             maxQuestions = if (rawMaxQ == 0) 0 else rawMaxQ.coerceIn(15, 60),
@@ -115,6 +121,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun clearCustomApiKey() {
         context.settingsDataStore.edit { prefs ->
             prefs.remove(Keys.CUSTOM_API_KEY)
+            prefs.remove(Keys.AVAILABLE_CUSTOM_MODELS)
             prefs[Keys.USE_CUSTOM_API_KEY] = false
         }
     }
@@ -122,6 +129,23 @@ class SettingsRepository(private val context: Context) {
     suspend fun setCustomModelName(model: String) {
         context.settingsDataStore.edit {
             it[Keys.CUSTOM_MODEL_NAME] = normalizeGeminiModelId(model)
+        }
+    }
+
+    suspend fun setAvailableCustomModels(models: List<String>) {
+        val cleaned = models.map { normalizeGeminiModelId(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        context.settingsDataStore.edit { prefs ->
+            if (cleaned.isEmpty()) {
+                prefs.remove(Keys.AVAILABLE_CUSTOM_MODELS)
+            } else {
+                prefs[Keys.AVAILABLE_CUSTOM_MODELS] = cleaned.joinToString("\n")
+                val current = normalizeGeminiModelId(prefs[Keys.CUSTOM_MODEL_NAME])
+                if (current !in cleaned) {
+                    prefs[Keys.CUSTOM_MODEL_NAME] = cleaned.first()
+                }
+            }
         }
     }
 

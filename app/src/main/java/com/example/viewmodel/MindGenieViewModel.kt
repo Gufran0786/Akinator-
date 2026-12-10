@@ -66,9 +66,12 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
     private var currentConfidence: Int = 0
     private var currentGuess: CharacterGuess? = null
     private var cachedInternetImage: InternetImageResult? = null
+    private val pendingImageCandidates = mutableListOf<InternetImageResult>()
+    private var triedWebFallbackForCurrentGuess: Boolean = false
 
     private var activeAiJob: Job? = null
     private var activeImageJob: Job? = null
+    private var modelDiscoveryJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -111,6 +114,10 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
     fun openSettings() {
         _apiKeyTestState.value = ApiKeyTestState.Idle
         _isSettingsOpen.value = true
+        val current = settings.value
+        if (current.customApiKey.isNotBlank() && current.availableCustomModels.isEmpty()) {
+            discoverModelsSilently(current.customApiKey)
+        }
     }
 
     fun closeSettings() {
@@ -140,10 +147,14 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             settingsRepository.saveCustomApiKey(apiKey, autoEnable = true)
             _apiKeyTestState.value = ApiKeyTestState.Idle
+            if (apiKey.isNotBlank()) {
+                discoverModelsSilently(apiKey)
+            }
         }
     }
 
     fun clearCustomApiKey() {
+        modelDiscoveryJob?.cancel()
         viewModelScope.launch {
             settingsRepository.clearCustomApiKey()
             _apiKeyTestState.value = ApiKeyTestState.Idle
@@ -154,13 +165,34 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { settingsRepository.setCustomModelName(model) }
     }
 
+    private fun discoverModelsSilently(apiKey: String) {
+        modelDiscoveryJob?.cancel()
+        modelDiscoveryJob = viewModelScope.launch {
+            aiEngine.fetchAvailableRestModels(apiKey).onSuccess { models ->
+                if (models.isNotEmpty()) {
+                    settingsRepository.setAvailableCustomModels(models)
+                }
+            }
+        }
+    }
+
     fun testApiKey(apiKey: String, modelName: String) {
         viewModelScope.launch {
             _apiKeyTestState.value = ApiKeyTestState.Testing
             val result = aiEngine.testUserApiKey(apiKey, modelName)
-            _apiKeyTestState.value = result.fold(
-                onSuccess = { ApiKeyTestState.Success(it) },
-                onFailure = { ApiKeyTestState.Failed(it.localizedMessage ?: "API key test failed.") }
+            result.fold(
+                onSuccess = { outcome ->
+                    if (outcome.availableModels.isNotEmpty()) {
+                        settingsRepository.setAvailableCustomModels(outcome.availableModels)
+                    }
+                    settingsRepository.setCustomModelName(outcome.workingModel)
+                    _apiKeyTestState.value = ApiKeyTestState.Success(outcome.message)
+                },
+                onFailure = { error ->
+                    _apiKeyTestState.value = ApiKeyTestState.Failed(
+                        error.localizedMessage ?: "API key test failed."
+                    )
+                }
             )
         }
     }
@@ -204,6 +236,8 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         currentConfidence = 0
         currentGuess = null
         cachedInternetImage = null
+        pendingImageCandidates.clear()
+        triedWebFallbackForCurrentGuess = false
         requestNextAiTurn()
     }
 
@@ -257,6 +291,8 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         qaCountAtLastWrongGuess = qaHistory.size
         currentGuess = null
         cachedInternetImage = null
+        pendingImageCandidates.clear()
+        triedWebFallbackForCurrentGuess = false
         currentConfidence = (currentConfidence - 20).coerceAtLeast(35)
 
         val maxQ = settings.value.maxQuestions
@@ -290,6 +326,8 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         }
         currentGuess = null
         cachedInternetImage = null
+        pendingImageCandidates.clear()
+        triedWebFallbackForCurrentGuess = false
         viewModelScope.launch {
             settingsRepository.addLearnedCharacter(trimmed)
         }
@@ -357,12 +395,64 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun showInternetPhotoForCurrentGuess() {
         val guess = currentGuess ?: return
+        val currentImage = (_uiState.value as? GameUiState.GuessReveal)?.imageState
         val cached = cachedInternetImage
-        if (cached != null) {
+        if (cached != null && currentImage !is CharacterImageState.Error) {
             activeImageJob?.cancel()
             updateGuessImageState(CharacterImageState.UrlLoaded(cached.url, cached.sourceLabel))
         } else {
+            cachedInternetImage = null
             loadCharacterPortrait(guess, forceInternet = true)
+        }
+    }
+
+    fun onImageLoadFailed(failedUrl: String) {
+        val currentState = _uiState.value
+        val activeUrl = when (currentState) {
+            is GameUiState.GuessReveal -> (currentState.imageState as? CharacterImageState.UrlLoaded)?.url
+            is GameUiState.Victory -> (currentState.imageState as? CharacterImageState.UrlLoaded)?.url
+            else -> null
+        }
+        if (activeUrl != null && activeUrl != failedUrl) return
+
+        pendingImageCandidates.removeAll { it.url == failedUrl }
+        val next = pendingImageCandidates.removeFirstOrNull()
+        if (next != null) {
+            cachedInternetImage = next
+            updateGuessImageState(CharacterImageState.UrlLoaded(next.url, next.sourceLabel))
+            return
+        }
+
+        val guess = currentGuess
+        if (guess != null && !triedWebFallbackForCurrentGuess) {
+            triedWebFallbackForCurrentGuess = true
+            activeImageJob?.cancel()
+            updateGuessImageState(CharacterImageState.Loading("Searching web for character photo…"))
+            activeImageJob = viewModelScope.launch {
+                val webCandidates = imageRepository.fetchWebFallbackImages(
+                    characterName = guess.name,
+                    subtitle = guess.subtitle
+                ).filter { it.url != failedUrl }
+                if (webCandidates.isNotEmpty()) {
+                    pendingImageCandidates.clear()
+                    val first = webCandidates.first()
+                    if (webCandidates.size > 1) {
+                        pendingImageCandidates.addAll(webCandidates.drop(1))
+                    }
+                    cachedInternetImage = first
+                    updateGuessImageState(CharacterImageState.UrlLoaded(first.url, first.sourceLabel))
+                } else {
+                    cachedInternetImage = null
+                    updateGuessImageState(
+                        CharacterImageState.Error("Could not load internet photo for ${guess.name}.")
+                    )
+                }
+            }
+        } else {
+            cachedInternetImage = null
+            updateGuessImageState(
+                CharacterImageState.Error("Could not load portrait image.")
+            )
         }
     }
 
@@ -378,6 +468,8 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         qaCountAtLastWrongGuess = -1
         currentGuess = null
         cachedInternetImage = null
+        pendingImageCandidates.clear()
+        triedWebFallbackForCurrentGuess = false
         emitHomeState()
     }
 
@@ -420,7 +512,14 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
                     wrongGuesses = wrongGuesses.toList(),
                     settings = currentSettings,
                     forceGuess = forceGuess,
-                    mustAskBeforeGuess = mustAskBeforeGuess
+                    mustAskBeforeGuess = mustAskBeforeGuess,
+                    onModelsDiscovered = { discovered ->
+                        if (discovered.isNotEmpty()) {
+                            viewModelScope.launch {
+                                settingsRepository.setAvailableCustomModels(discovered)
+                            }
+                        }
+                    }
                 )
 
                 when (outcome) {
@@ -443,6 +542,8 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
                         currentReaction = outcome.reaction
                         currentConfidence = outcome.guess.confidence
                         cachedInternetImage = null
+                        pendingImageCandidates.clear()
+                        triedWebFallbackForCurrentGuess = false
                         val autoLoad = currentSettings.autoFetchImage
                         _uiState.value = GameUiState.GuessReveal(
                             guess = outcome.guess,
@@ -469,8 +570,14 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI turn failed", e)
+                val rawMessage = e.localizedMessage ?: "Failed to reach MindGenie AI."
+                val friendlyMessage = if ("app check" in rawMessage.lowercase() && !currentSettings.useCustomApiKey) {
+                    "Built-in Firebase AI requires Play Store verification. Open Settings to paste your free Gemini API key!"
+                } else {
+                    rawMessage
+                }
                 _uiState.value = GameUiState.Error(
-                    message = e.localizedMessage ?: "Failed to reach MindGenie AI.",
+                    message = friendlyMessage,
                     canRetryLastStep = true
                 )
             }
@@ -479,32 +586,40 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun loadCharacterPortrait(guess: CharacterGuess, forceInternet: Boolean) {
         activeImageJob?.cancel()
+        pendingImageCandidates.clear()
+        triedWebFallbackForCurrentGuess = false
         updateGuessImageState(CharacterImageState.Loading("Fetching character photo from internet…"))
         activeImageJob = viewModelScope.launch {
-            val internetResult = imageRepository.fetchInternetCharacterImage(
+            val internetResults = imageRepository.fetchInternetCharacterImages(
                 wikipediaTitle = guess.wikipediaTitle,
                 characterName = guess.name,
                 subtitle = guess.subtitle
             )
-            if (internetResult != null) {
-                cachedInternetImage = internetResult
+            val first = internetResults.firstOrNull()
+            if (first != null) {
+                if (internetResults.size > 1) {
+                    pendingImageCandidates.addAll(internetResults.drop(1))
+                }
+                cachedInternetImage = first
                 val current = _uiState.value
                 if (current is GameUiState.GuessReveal) {
                     _uiState.value = current.copy(
                         imageState = CharacterImageState.UrlLoaded(
-                            url = internetResult.url,
-                            sourceLabel = internetResult.sourceLabel
+                            url = first.url,
+                            sourceLabel = first.sourceLabel
                         ),
                         hasInternetFallback = true
                     )
                 }
-            } else if (!forceInternet) {
-                // Fall back to Gemini AI portrait if no internet photo was found
-                generateAiPortraitForCurrentGuess()
             } else {
-                updateGuessImageState(
-                    CharacterImageState.Error("No internet portrait found for ${guess.name}.")
-                )
+                val usingCustomKey = settings.value.useCustomApiKey && settings.value.customApiKey.isNotBlank()
+                if (!forceInternet && !usingCustomKey) {
+                    generateAiPortraitForCurrentGuess()
+                } else {
+                    updateGuessImageState(
+                        CharacterImageState.Error("No internet portrait found for ${guess.name}.")
+                    )
+                }
             }
         }
     }
@@ -512,7 +627,10 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
     private fun updateGuessImageState(newImageState: CharacterImageState) {
         val current = _uiState.value
         if (current is GameUiState.GuessReveal) {
-            _uiState.value = current.copy(imageState = newImageState)
+            _uiState.value = current.copy(
+                imageState = newImageState,
+                hasInternetFallback = cachedInternetImage != null || newImageState is CharacterImageState.Error
+            )
         } else if (current is GameUiState.Victory) {
             _uiState.value = current.copy(imageState = newImageState)
         }

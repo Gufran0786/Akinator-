@@ -93,6 +93,7 @@ fun GuessRevealScreen(
     onSubmitCorrectCharacter: (String) -> Unit,
     onGenerateAiPortrait: () -> Unit,
     onShowInternetPhoto: () -> Unit,
+    onImageLoadError: (String) -> Unit = {},
     onExitToHome: () -> Unit
 ) {
     BackHandler { onExitToHome() }
@@ -166,7 +167,8 @@ fun GuessRevealScreen(
                 imageState = imageState,
                 hasInternetFallback = hasInternetFallback,
                 onGenerateAiPortrait = onGenerateAiPortrait,
-                onShowInternetPhoto = onShowInternetPhoto
+                onShowInternetPhoto = onShowInternetPhoto,
+                onImageLoadError = onImageLoadError
             )
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -454,7 +456,8 @@ fun CharacterPortraitCard(
     imageState: CharacterImageState,
     hasInternetFallback: Boolean = false,
     onGenerateAiPortrait: (() -> Unit)? = null,
-    onShowInternetPhoto: (() -> Unit)? = null
+    onShowInternetPhoto: (() -> Unit)? = null,
+    onImageLoadError: ((String) -> Unit)? = null
 ) {
     val haptic = LocalHapticController.current
 
@@ -517,7 +520,12 @@ fun CharacterPortraitCard(
                         SubcomposeAsyncImage(
                             model = ImageRequest.Builder(context)
                                 .data(imageState.url)
-                                .addHeader("User-Agent", "MindGenieAndroidApp/1.0 (https://example.com)")
+                                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+                                .listener(
+                                    onError = { _, _ ->
+                                        onImageLoadError?.invoke(imageState.url)
+                                    }
+                                )
                                 .crossfade(true)
                                 .build(),
                             contentDescription = stringResource(R.string.cd_character_portrait),
@@ -592,6 +600,24 @@ fun CharacterPortraitCard(
                                 color = ErrorCoral,
                                 textAlign = TextAlign.Center
                             )
+                            if (onShowInternetPhoto != null) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        haptic.tap()
+                                        onShowInternetPhoto()
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(text = stringResource(R.string.error_retry_button))
+                                }
+                            }
                         }
                     }
                 }
@@ -677,6 +703,7 @@ fun VictoryScreen(
     imageState: CharacterImageState,
     totalWins: Int,
     onPlayAgain: () -> Unit,
+    onImageLoadError: (String) -> Unit = {},
     onBackHome: () -> Unit
 ) {
     BackHandler { onBackHome() }
@@ -724,7 +751,10 @@ fun VictoryScreen(
 
             Spacer(modifier = Modifier.height(18.dp))
 
-            CharacterPortraitCard(imageState = imageState)
+            CharacterPortraitCard(
+                imageState = imageState,
+                onImageLoadError = onImageLoadError
+            )
 
             Spacer(modifier = Modifier.height(20.dp))
 

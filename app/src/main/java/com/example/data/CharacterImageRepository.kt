@@ -11,8 +11,10 @@ import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -20,6 +22,13 @@ import java.util.concurrent.TimeUnit
 private const val TAG = "CharacterImageRepo"
 private const val IMAGE_GEN_TIMEOUT_MS = 60_000L
 private const val USER_AGENT = "MindGenieAndroidApp/1.0 (https://example.com)"
+private const val BROWSER_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+private val BING_MURL_HTML_REGEX = Regex("""murl&quot;:&quot;(https?://[^&]+?)&quot;""")
+private val BING_TURL_HTML_REGEX = Regex("""turl&quot;:&quot;(https?://[^&]+?)&quot;""")
+private val BING_MURL_JSON_REGEX = Regex(""""murl":"(https?:[^"]+?)"""")
+private val BING_TURL_JSON_REGEX = Regex(""""turl":"(https?:[^"]+?)"""")
 
 data class InternetImageResult(
     val url: String,
@@ -32,6 +41,7 @@ class CharacterImageRepository {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(true)
             .build()
     }
 
@@ -45,45 +55,127 @@ class CharacterImageRepository {
         )
     }
 
-    suspend fun fetchInternetCharacterImage(
+    suspend fun fetchInternetCharacterImages(
         wikipediaTitle: String,
         characterName: String,
         subtitle: String
-    ): InternetImageResult? = withContext(Dispatchers.IO) {
+    ): List<InternetImageResult> = withContext(Dispatchers.IO) {
+        val results = LinkedHashMap<String, InternetImageResult>()
+
+        fun addCandidate(url: String?, source: String) {
+            if (isRenderableImageUrl(url) && !results.containsKey(url)) {
+                results[url!!] = InternetImageResult(url, source)
+            }
+        }
+
         val cleanTitle = wikipediaTitle.trim().replace(' ', '_')
         if (cleanTitle.isNotEmpty()) {
-            fetchSummaryThumbnail(cleanTitle)?.let {
-                return@withContext InternetImageResult(it, "Wikipedia")
-            }
+            fetchSummaryThumbnail(cleanTitle)?.let { addCandidate(it, "Wikipedia") }
         }
 
         val cleanName = characterName.trim()
-        val combinedQuery = listOf(cleanName, subtitle.trim())
+        val cleanSubtitle = subtitle.trim()
+        val combinedQuery = listOf(cleanName, cleanSubtitle)
             .filter { it.isNotEmpty() }
             .joinToString(" ")
 
-        if (cleanName.isNotEmpty()) {
-            fetchWikipediaSearchThumbnail(cleanName)?.let {
-                return@withContext InternetImageResult(it, "Wikipedia")
+        if (cleanName.isNotEmpty() && results.size < 2) {
+            fetchWikipediaSearchThumbnails("en.wikipedia.org", cleanName).forEach {
+                addCandidate(it, "Wikipedia")
             }
         }
 
-        if (combinedQuery.isNotEmpty() && combinedQuery != cleanName) {
-            fetchWikipediaSearchThumbnail(combinedQuery)?.let {
-                return@withContext InternetImageResult(it, "Wikipedia")
+        if (combinedQuery.isNotEmpty() && combinedQuery != cleanName && results.size < 2) {
+            fetchWikipediaSearchThumbnails("en.wikipedia.org", combinedQuery).forEach {
+                addCandidate(it, "Wikipedia")
             }
         }
 
-        if (cleanName.isNotEmpty()) {
-            fetchJikanAnimeImage(cleanName)?.let {
-                return@withContext InternetImageResult(it, "Anime DB")
-            }
-            fetchWikimediaCommonsImage(cleanName)?.let {
-                return@withContext InternetImageResult(it, "Wikimedia")
+        val animeHint = isAnimeOrMangaHint(cleanSubtitle)
+        if (cleanName.isNotEmpty() && (animeHint || results.isEmpty())) {
+            fetchAniListCharacterImage(cleanName)?.let { addCandidate(it, "AniList") }
+        }
+
+        if (cleanName.isNotEmpty() && (animeHint || results.isEmpty())) {
+            fetchJikanAnimeImage(cleanName)?.let { addCandidate(it, "Anime DB") }
+        }
+
+        if (cleanName.isNotEmpty() && results.isEmpty()) {
+            fetchWikipediaSearchThumbnails("hi.wikipedia.org", cleanName).forEach {
+                addCandidate(it, "Wikipedia")
             }
         }
 
-        null
+        // Broad internet fallback (DuckDuckGo + Bing Image Search + Wikimedia)
+        if (cleanName.isNotEmpty() && results.size < 2) {
+            collectBroadWebImages(cleanName, cleanSubtitle).forEach { item ->
+                addCandidate(item.url, item.sourceLabel)
+            }
+        }
+
+        results.values.toList()
+    }
+
+    suspend fun fetchWebFallbackImages(
+        characterName: String,
+        subtitle: String
+    ): List<InternetImageResult> = withContext(Dispatchers.IO) {
+        val cleanName = characterName.trim()
+        if (cleanName.isEmpty()) return@withContext emptyList()
+        val results = LinkedHashMap<String, InternetImageResult>()
+
+        fun addCandidate(url: String?, source: String) {
+            if (isRenderableImageUrl(url) && !results.containsKey(url)) {
+                results[url!!] = InternetImageResult(url, source)
+            }
+        }
+
+        fetchAniListCharacterImage(cleanName)?.let { addCandidate(it, "AniList") }
+        fetchJikanAnimeImage(cleanName)?.let { addCandidate(it, "Anime DB") }
+        collectBroadWebImages(cleanName, subtitle.trim()).forEach { item ->
+            addCandidate(item.url, item.sourceLabel)
+        }
+        results.values.toList()
+    }
+
+    private fun collectBroadWebImages(
+        cleanName: String,
+        cleanSubtitle: String
+    ): List<InternetImageResult> {
+        val collected = mutableListOf<InternetImageResult>()
+        val searchQuery = listOf(cleanName, cleanSubtitle)
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+
+        fetchDuckDuckGoImage(searchQuery)?.let {
+            collected.add(InternetImageResult(it, "Web"))
+        }
+        if (searchQuery != cleanName && collected.isEmpty()) {
+            fetchDuckDuckGoImage(cleanName)?.let {
+                collected.add(InternetImageResult(it, "Web"))
+            }
+        }
+
+        val bingQuery = if (cleanSubtitle.isNotEmpty()) {
+            "$cleanName $cleanSubtitle character photo"
+        } else {
+            "$cleanName character"
+        }
+        collected.addAll(fetchBingWebImages(bingQuery))
+        if (collected.isEmpty()) {
+            collected.addAll(fetchBingWebImages(cleanName))
+        }
+
+        fetchWikimediaCommonsImages(cleanName).forEach { url ->
+            collected.add(InternetImageResult(url, "Wikimedia"))
+        }
+        return collected
+    }
+
+    private fun isAnimeOrMangaHint(subtitle: String): Boolean {
+        val lower = subtitle.lowercase()
+        return listOf("anime", "manga", "shinobi", "ninja", "saiyan", "pirate", "shonen", "one piece", "naruto", "dragon ball", "pokemon", "doraemon")
+            .any { it in lower }
     }
 
     private fun fetchSummaryThumbnail(title: String): String? {
@@ -109,31 +201,72 @@ class CharacterImageRepository {
         }
     }
 
-    private fun fetchWikipediaSearchThumbnail(query: String): String? {
+    private fun fetchWikipediaSearchThumbnails(host: String, query: String): List<String> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
-            val url = "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=$encoded&gsrlimit=5&prop=pageimages&piprop=thumbnail|original&pithumbsize=720&format=json"
+            val url = "https://$host/w/api.php?action=query&generator=search&gsrsearch=$encoded&gsrlimit=5&prop=pageimages&piprop=thumbnail|original&pithumbsize=720&format=json"
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
                 .build()
             httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body?.string() ?: return null
-                val json = JSONObject(body)
-                val pages = json.optJSONObject("query")?.optJSONObject("pages") ?: return null
+                if (!response.isSuccessful) return emptyList()
+                val body = response.body?.string() ?: return emptyList()
+                val pages = JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
+                    ?: return emptyList()
+                val found = mutableListOf<String>()
                 val keys = pages.keys()
                 while (keys.hasNext()) {
                     val page = pages.optJSONObject(keys.next()) ?: continue
                     val thumb = page.optJSONObject("thumbnail")?.optString("source")
-                    if (isRenderableImageUrl(thumb)) return thumb
+                    if (isRenderableImageUrl(thumb)) found.add(thumb!!)
                     val orig = page.optJSONObject("original")?.optString("source")
-                    if (isRenderableImageUrl(orig)) return orig
+                    if (isRenderableImageUrl(orig)) found.add(orig!!)
                 }
-                null
+                found.distinct()
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Wikipedia search lookup failed for $query", e)
+            Log.w(TAG, "Wikipedia search lookup failed on $host for $query", e)
+            emptyList()
+        }
+    }
+
+    private fun fetchAniListCharacterImage(characterName: String): String? {
+        return try {
+            val gql = """
+                query (${'$'}search: String) {
+                  Character(search: ${'$'}search) {
+                    image {
+                      large
+                      medium
+                    }
+                  }
+                }
+            """.trimIndent()
+            val payload = JSONObject().apply {
+                put("query", gql)
+                put("variables", JSONObject().put("search", characterName))
+            }
+            val request = Request.Builder()
+                .url("https://graphql.anilist.co")
+                .header("User-Agent", USER_AGENT)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body?.string() ?: return null
+                val image = JSONObject(body)
+                    .optJSONObject("data")
+                    ?.optJSONObject("Character")
+                    ?.optJSONObject("image")
+                    ?: return null
+                val large = image.optString("large")
+                if (isRenderableImageUrl(large)) return large
+                val medium = image.optString("medium")
+                if (isRenderableImageUrl(medium)) medium else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "AniList image lookup failed for $characterName", e)
             null
         }
     }
@@ -141,7 +274,7 @@ class CharacterImageRepository {
     private fun fetchJikanAnimeImage(characterName: String): String? {
         return try {
             val encoded = URLEncoder.encode(characterName, "UTF-8")
-            val url = "https://api.jikan.moe/v4/characters?q=$encoded&limit=1"
+            val url = "https://api.jikan.moe/v4/characters?q=$encoded&limit=3"
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
@@ -150,10 +283,12 @@ class CharacterImageRepository {
                 if (!response.isSuccessful) return null
                 val body = response.body?.string() ?: return null
                 val data = JSONObject(body).optJSONArray("data") ?: return null
-                if (data.length() == 0) return null
-                val images = data.optJSONObject(0)?.optJSONObject("images") ?: return null
-                val jpgUrl = images.optJSONObject("jpg")?.optString("image_url")
-                if (isRenderableImageUrl(jpgUrl)) jpgUrl else null
+                for (i in 0 until data.length()) {
+                    val images = data.optJSONObject(i)?.optJSONObject("images") ?: continue
+                    val jpgUrl = images.optJSONObject("jpg")?.optString("image_url")
+                    if (isRenderableImageUrl(jpgUrl)) return jpgUrl
+                }
+                null
             }
         } catch (e: Exception) {
             Log.w(TAG, "Jikan image lookup failed for $characterName", e)
@@ -161,7 +296,90 @@ class CharacterImageRepository {
         }
     }
 
-    private fun fetchWikimediaCommonsImage(query: String): String? {
+    private fun fetchDuckDuckGoImage(query: String): String? {
+        return try {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val url = "https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1"
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", USER_AGENT)
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body?.string() ?: return null
+                val rawImg = JSONObject(body).optString("Image").trim()
+                if (rawImg.isBlank()) return null
+                val fullUrl = when {
+                    rawImg.startsWith("https://") -> rawImg
+                    rawImg.startsWith("/") -> "https://duckduckgo.com$rawImg"
+                    else -> return null
+                }
+                fullUrl.takeIf { isRenderableImageUrl(it) }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "DuckDuckGo lookup failed for $query", e)
+            null
+        }
+    }
+
+    private fun fetchBingWebImages(query: String): List<InternetImageResult> {
+        return try {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val url = "https://www.bing.com/images/search?q=$encoded&adlt=strict&first=1"
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", BROWSER_USER_AGENT)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return emptyList()
+                val html = response.body?.string().orEmpty()
+                if (html.isBlank()) return emptyList()
+
+                val murls = (BING_MURL_HTML_REGEX.findAll(html).map { it.groupValues[1] } +
+                    BING_MURL_JSON_REGEX.findAll(html).map { it.groupValues[1] })
+                    .map(::unescapeBingUrl)
+                    .filter { isRenderableImageUrl(it) }
+                    .distinct()
+                    .take(4)
+                    .toList()
+
+                val turls = (BING_TURL_HTML_REGEX.findAll(html).map { it.groupValues[1] } +
+                    BING_TURL_JSON_REGEX.findAll(html).map { it.groupValues[1] })
+                    .map(::unescapeBingUrl)
+                    .filter { isRenderableImageUrl(it) }
+                    .distinct()
+                    .take(4)
+                    .toList()
+
+                // Interleave high-res web URLs and ultra-reliable Bing CDN thumbnails
+                val combined = mutableListOf<InternetImageResult>()
+                val maxLen = maxOf(murls.size, turls.size)
+                for (i in 0 until maxLen) {
+                    if (i < murls.size) {
+                        combined.add(InternetImageResult(murls[i], "Web Search"))
+                    }
+                    if (i < turls.size) {
+                        combined.add(InternetImageResult(turls[i], "Web Image"))
+                    }
+                }
+                combined.take(6)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Bing web image search failed for $query", e)
+            emptyList()
+        }
+    }
+
+    private fun unescapeBingUrl(raw: String): String {
+        return raw
+            .replace("&amp;", "&")
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
+            .trim()
+    }
+
+    private fun fetchWikimediaCommonsImages(query: String): List<String> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val url = "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=$encoded&gsrlimit=5&prop=imageinfo&iiprop=url|mime&iiurlwidth=720&format=json"
@@ -170,9 +388,11 @@ class CharacterImageRepository {
                 .header("User-Agent", USER_AGENT)
                 .build()
             httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body?.string() ?: return null
-                val pages = JSONObject(body).optJSONObject("query")?.optJSONObject("pages") ?: return null
+                if (!response.isSuccessful) return emptyList()
+                val body = response.body?.string() ?: return emptyList()
+                val pages = JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
+                    ?: return emptyList()
+                val found = mutableListOf<String>()
                 val keys = pages.keys()
                 while (keys.hasNext()) {
                     val page = pages.optJSONObject(keys.next()) ?: continue
@@ -180,23 +400,27 @@ class CharacterImageRepository {
                     val mime = info.optString("mime")
                     if (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") {
                         val thumbUrl = info.optString("thumburl")
-                        if (isRenderableImageUrl(thumbUrl)) return thumbUrl
+                        if (isRenderableImageUrl(thumbUrl)) found.add(thumbUrl)
                         val directUrl = info.optString("url")
-                        if (isRenderableImageUrl(directUrl)) return directUrl
+                        if (isRenderableImageUrl(directUrl)) found.add(directUrl)
                     }
                 }
-                null
+                found.distinct()
             }
         } catch (e: Exception) {
             Log.w(TAG, "Wikimedia Commons lookup failed for $query", e)
-            null
+            emptyList()
         }
     }
 
     private fun isRenderableImageUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         val lower = url.lowercase()
-        return lower.startsWith("https://") && !lower.endsWith(".svg")
+        if (!lower.startsWith("https://")) return false
+        return ".svg" !in lower &&
+            ".ico" !in lower &&
+            "questionmark" !in lower &&
+            "blank.gif" !in lower
     }
 
     suspend fun generateAiPortrait(

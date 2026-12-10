@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.util.Log
 import com.example.data.AppSettings
+import com.example.data.CUSTOM_GEMINI_MODEL_PRESETS
 import com.example.data.DEFAULT_CUSTOM_GEMINI_MODEL
 import com.example.data.normalizeGeminiModelId
 import com.example.model.AiTurnOutcome
@@ -24,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -33,25 +35,45 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "AkinatorAiEngine"
-private const val PRIMARY_TIMEOUT_MS = 20_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private val FIREBASE_MODEL_TIMEOUTS_MS = listOf(16_000L, 18_000L, 22_000L)
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:404|429|500|502|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:401|403)\\b")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
     "high demand",
+    "spikes in demand",
+    "try again later",
+    "temporarily",
     "resource exhausted",
     "resource_exhausted",
     "quota",
     "rate limit",
     "too many requests",
     "deadline exceeded",
+    "timed out",
+    "timeout",
+    "not found",
+    "not supported",
+    "no longer available"
 )
+
+data class ApiKeyTestOutcome(
+    val message: String,
+    val workingModel: String,
+    val availableModels: List<String>
+)
+
+private class GeminiRestException(
+    val httpCode: Int,
+    message: String
+) : IllegalStateException(message)
 
 class AkinatorAiEngine {
 
@@ -61,6 +83,8 @@ class AkinatorAiEngine {
             .readTimeout(25, TimeUnit.SECONDS)
             .build()
     }
+
+    private val discoveredModelsByKey = ConcurrentHashMap<String, List<String>>()
 
     private val akinatorTurnSchema = Schema.obj(
         properties = mapOf(
@@ -142,7 +166,7 @@ class AkinatorAiEngine {
         }
     }
 
-    private val fastFirebaseModel: GenerativeModel by lazy {
+    private val liteFirebaseModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
             modelName = "gemini-3.5-flash-lite",
             generationConfig = buildConfig(ThinkingLevel.MINIMAL),
@@ -150,7 +174,15 @@ class AkinatorAiEngine {
         )
     }
 
-    private val accurateFirebaseModel: GenerativeModel by lazy {
+    private val flashFirebaseModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = buildConfig(ThinkingLevel.LOW),
+            systemInstruction = systemInstructionContent
+        )
+    }
+
+    private val hydrogenFirebaseModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
             modelName = "gemini-4-hydrogen",
             generationConfig = buildConfig(ThinkingLevel.LOW),
@@ -158,40 +190,63 @@ class AkinatorAiEngine {
         )
     }
 
+    private fun isNonRetryableAuthError(httpCode: Int, message: String): Boolean {
+        val lower = message.lowercase()
+        return httpCode in listOf(401, 403) ||
+            "app check" in lower ||
+            "api key not valid" in lower ||
+            "api_key_invalid" in lower ||
+            "permission denied" in lower ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower)
+    }
+
+    private fun isTransientMessage(message: String): Boolean {
+        val lower = message.lowercase()
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in lower }
+    }
+
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is IOException) {
             return true
         }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        val message = e.message.orEmpty()
+        if (isNonRetryableAuthError(0, message)) {
+            return false
         }
-        return false
+        if (e is ServerException) {
+            return isTransientMessage(message)
+        }
+        return isTransientMessage(message)
     }
 
     private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
+        models: List<GenerativeModel>,
         block: suspend (GenerativeModel) -> T
     ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+        var lastError: Exception? = null
+        models.forEachIndexed { index, model ->
+            val timeoutMs = FIREBASE_MODEL_TIMEOUTS_MS.getOrElse(index) { 18_000L }
+            try {
+                return withTimeout(timeoutMs) { block(model) }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Firebase model #${index + 1} timed out after ${timeoutMs}ms", e)
+                lastError = e
+            } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e) || index == models.lastIndex) {
+                    throw e
+                }
+                Log.w(TAG, "Firebase model #${index + 1} hit transient error; failing over", e)
+                lastError = e
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            if (index < models.lastIndex) {
+                delay(400L)
+            }
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        throw lastError ?: IllegalStateException("All AI models are currently busy.")
     }
 
     suspend fun nextTurn(
@@ -201,7 +256,8 @@ class AkinatorAiEngine {
         wrongGuesses: List<String>,
         settings: AppSettings,
         forceGuess: Boolean = false,
-        mustAskBeforeGuess: Boolean = false
+        mustAskBeforeGuess: Boolean = false,
+        onModelsDiscovered: (List<String>) -> Unit = {}
     ): AiTurnOutcome {
         val basePrompt = buildTurnPrompt(
             category = category,
@@ -222,7 +278,8 @@ class AkinatorAiEngine {
                 answeredCount = history.size,
                 accuracyThreshold = settings.accuracyThreshold,
                 forceGuess = forceGuess,
-                mustAskBeforeGuess = mustAskBeforeGuess
+                mustAskBeforeGuess = mustAskBeforeGuess,
+                onModelsDiscovered = onModelsDiscovered
             )
             if (result.outcome != null) {
                 return result.outcome
@@ -256,19 +313,25 @@ class AkinatorAiEngine {
         answeredCount: Int,
         accuracyThreshold: Int,
         forceGuess: Boolean,
-        mustAskBeforeGuess: Boolean
+        mustAskBeforeGuess: Boolean,
+        onModelsDiscovered: (List<String>) -> Unit
     ): ParsedTurnResult {
         val jsonString = if (settings.useCustomApiKey && settings.customApiKey.isNotBlank()) {
             callGeminiRestApi(
                 apiKey = settings.customApiKey,
                 modelName = normalizeGeminiModelId(settings.customModelName),
+                savedModels = settings.availableCustomModels,
                 prompt = prompt,
-                turboMode = settings.turboMode
+                turboMode = settings.turboMode,
+                onModelsDiscovered = onModelsDiscovered
             )
         } else {
-            val primary = if (settings.turboMode) fastFirebaseModel else accurateFirebaseModel
-            val fallback = if (settings.turboMode) accurateFirebaseModel else fastFirebaseModel
-            runWithFallback(primary = primary, fallback = fallback) { model ->
+            val orderedModels = if (settings.turboMode) {
+                listOf(liteFirebaseModel, flashFirebaseModel, hydrogenFirebaseModel)
+            } else {
+                listOf(hydrogenFirebaseModel, flashFirebaseModel, liteFirebaseModel)
+            }
+            runWithFallback(models = orderedModels) { model ->
                 val buffer = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     val delta = chunk.text
@@ -293,96 +356,333 @@ class AkinatorAiEngine {
         )
     }
 
-    suspend fun testUserApiKey(apiKey: String, modelName: String): Result<String> =
+    suspend fun fetchAvailableRestModels(apiKey: String): Result<List<String>> =
         withContext(Dispatchers.IO) {
             val cleanKey = apiKey.trim()
             if (cleanKey.isEmpty()) {
                 return@withContext Result.failure(IllegalArgumentException("Please enter an API key first."))
             }
-            val targetModel = normalizeGeminiModelId(modelName)
             try {
-                val payload = JSONObject().apply {
-                    put(
-                        "contents",
-                        JSONArray().put(
-                            JSONObject().put(
-                                "parts",
-                                JSONArray().put(JSONObject().put("text", "Reply with OK"))
-                            )
-                        )
-                    )
-                    put(
-                        "generationConfig",
-                        JSONObject().put("maxOutputTokens", 32)
-                    )
-                }
                 val request = Request.Builder()
-                    .url("https://generativelanguage.googleapis.com/v1beta/models/$targetModel:generateContent")
+                    .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
                     .header("x-goog-api-key", cleanKey)
-                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .get()
                     .build()
 
                 httpClient.newCall(request).execute().use { response ->
-                    val bodyStr = response.body?.string().orEmpty()
+                    val rawBody = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         val errMsg = runCatching {
-                            JSONObject(bodyStr).optJSONObject("error")?.optString("message")
+                            JSONObject(rawBody).optJSONObject("error")?.optString("message")
                         }.getOrNull()
                         return@withContext Result.failure(
-                            IllegalStateException(errMsg?.takeIf { it.isNotBlank() }
-                                ?: "HTTP ${response.code}: Invalid key or model.")
+                            GeminiRestException(
+                                httpCode = response.code,
+                                message = errMsg?.takeIf { it.isNotBlank() }
+                                    ?: "HTTP ${response.code}: Unable to fetch models."
+                            )
                         )
                     }
-                    Result.success("Connected to $targetModel successfully!")
+                    val modelsArray = JSONObject(rawBody).optJSONArray("models") ?: JSONArray()
+                    val discovered = mutableListOf<String>()
+                    for (i in 0 until modelsArray.length()) {
+                        val obj = modelsArray.optJSONObject(i) ?: continue
+                        val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                        var supportsGenerate = false
+                        for (m in 0 until methods.length()) {
+                            if (methods.optString(m) == "generateContent") {
+                                supportsGenerate = true
+                                break
+                            }
+                        }
+                        if (!supportsGenerate) continue
+
+                        val id = obj.optString("name").removePrefix("models/").trim()
+                        if (isSuitableInteractiveModel(id)) {
+                            discovered.add(id)
+                        }
+                    }
+
+                    val sorted = discovered.distinct().sortedWith(
+                        compareBy<String>({ modelPriorityRank(it) }, { it })
+                    )
+                    if (sorted.isNotEmpty()) {
+                        discoveredModelsByKey[cleanKey] = sorted
+                    }
+                    Result.success(sorted)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Result.failure(e)
             }
         }
 
+    private fun isSuitableInteractiveModel(id: String): Boolean {
+        val lower = id.lowercase()
+        if (!lower.startsWith("gemini-")) return false
+        val excluded = listOf(
+            "embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics",
+            "computer-use", "deep-research", "lyria", "nano-banana", "gemma",
+            "gemini-1.", "gemini-2.0", "exp-", "experimental", "bisect"
+        )
+        return excluded.none { it in lower }
+    }
+
+    private fun modelPriorityRank(id: String): Int {
+        val lower = id.lowercase()
+        return when {
+            lower == "gemini-3.8-flash" -> 0
+            lower == "gemini-2.5-flash" -> 1
+            lower == "gemini-2.5-flash-lite" -> 2
+            lower.startsWith("gemini-3") && "flash" in lower -> 3
+            lower == "gemini-flash-latest" -> 4
+            lower == "gemini-flash-lite-latest" -> 5
+            lower.startsWith("gemini-4") -> 6
+            lower == "gemini-2.5-pro" -> 7
+            "flash" in lower -> 8
+            "pro" in lower -> 9
+            else -> 10
+        }
+    }
+
+    private fun mapAliasToRestModel(modelName: String, discovered: List<String>): String {
+        val normalized = normalizeGeminiModelId(modelName)
+        if (discovered.isNotEmpty() && normalized in discovered) {
+            return normalized
+        }
+        return when (normalized.lowercase()) {
+            "gemini-3.5-flash-lite" ->
+                discovered.firstOrNull { "flash-lite" in it.lowercase() } ?: "gemini-2.5-flash-lite"
+            "gemini-4-hydrogen" ->
+                discovered.firstOrNull { "2.5-pro" in it.lowercase() || "3" in it.lowercase() }
+                    ?: "gemini-2.5-pro"
+            else -> normalized
+        }
+    }
+
+    private fun buildCandidateModels(
+        requestedModel: String,
+        discovered: List<String>
+    ): List<String> {
+        val mapped = mapAliasToRestModel(requestedModel, discovered)
+        val combined = buildList {
+            add(mapped)
+            if (requestedModel != mapped) add(requestedModel)
+            addAll(discovered)
+            add(DEFAULT_CUSTOM_GEMINI_MODEL)
+            addAll(CUSTOM_GEMINI_MODEL_PRESETS)
+        }
+        return combined
+            .map { it.trim().removePrefix("models/") }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(5)
+    }
+
+    suspend fun testUserApiKey(apiKey: String, modelName: String): Result<ApiKeyTestOutcome> =
+        withContext(Dispatchers.IO) {
+            val cleanKey = apiKey.trim()
+            if (cleanKey.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Please enter an API key first."))
+            }
+
+            val discoveryResult = fetchAvailableRestModels(cleanKey)
+            val discovered = discoveryResult.getOrElse { err ->
+                if (err is GeminiRestException && isNonRetryableAuthError(err.httpCode, err.message.orEmpty())) {
+                    return@withContext Result.failure(err)
+                }
+                emptyList()
+            }
+
+            val targetModel = normalizeGeminiModelId(modelName)
+            val candidates = buildCandidateModels(targetModel, discovered)
+            var lastError: Exception? = null
+
+            for ((idx, candidate) in candidates.withIndex()) {
+                try {
+                    val payload = JSONObject().apply {
+                        put(
+                            "contents",
+                            JSONArray().put(
+                                JSONObject().put(
+                                    "parts",
+                                    JSONArray().put(JSONObject().put("text", "Reply with OK"))
+                                )
+                            )
+                        )
+                        put(
+                            "generationConfig",
+                            JSONObject().put("maxOutputTokens", 16)
+                        )
+                    }
+                    val request = Request.Builder()
+                        .url("https://generativelanguage.googleapis.com/v1beta/models/$candidate:generateContent")
+                        .header("x-goog-api-key", cleanKey)
+                        .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+
+                    val probeFailure: GeminiRestException? =
+                        httpClient.newCall(request).execute().use { response ->
+                            val bodyStr = response.body?.string().orEmpty()
+                            if (response.isSuccessful) {
+                                null
+                            } else {
+                                val errMsg = runCatching {
+                                    JSONObject(bodyStr).optJSONObject("error")?.optString("message")
+                                }.getOrNull()
+                                GeminiRestException(
+                                    httpCode = response.code,
+                                    message = errMsg?.takeIf { it.isNotBlank() }
+                                        ?: "HTTP ${response.code}: Unable to use $candidate."
+                                )
+                            }
+                        }
+
+                    if (probeFailure == null) {
+                        val finalModels = (discovered.ifEmpty { candidates })
+                            .let { list -> if (candidate in list) list else listOf(candidate) + list }
+                            .distinct()
+                        val msg = if (candidate == targetModel) {
+                            "Connected to $candidate! (${finalModels.size} working models unlocked)"
+                        } else {
+                            "Connected to $candidate! ($targetModel was busy/unavailable; ${finalModels.size} models unlocked)"
+                        }
+                        return@withContext Result.success(
+                            ApiKeyTestOutcome(
+                                message = msg,
+                                workingModel = candidate,
+                                availableModels = finalModels
+                            )
+                        )
+                    }
+
+                    lastError = probeFailure
+                    if (isNonRetryableAuthError(probeFailure.httpCode, probeFailure.message.orEmpty())) {
+                        return@withContext Result.failure(probeFailure)
+                    }
+                    if (idx < candidates.lastIndex) {
+                        delay(250L)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    if (idx < candidates.lastIndex) {
+                        delay(250L)
+                    }
+                }
+            }
+
+            Result.failure(lastError ?: IllegalStateException("Could not connect to any Gemini model."))
+        }
+
     private suspend fun callGeminiRestApi(
+        apiKey: String,
+        modelName: String,
+        savedModels: List<String>,
+        prompt: String,
+        turboMode: Boolean,
+        onModelsDiscovered: (List<String>) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        var discovered = savedModels.ifEmpty { discoveredModelsByKey[cleanKey].orEmpty() }
+        if (discovered.isEmpty()) {
+            val fresh = fetchAvailableRestModels(cleanKey)
+            if (fresh.isSuccess) {
+                discovered = fresh.getOrDefault(emptyList())
+                if (discovered.isNotEmpty()) {
+                    onModelsDiscovered(discovered)
+                }
+            } else {
+                val err = fresh.exceptionOrNull()
+                if (err is GeminiRestException && isNonRetryableAuthError(err.httpCode, err.message.orEmpty())) {
+                    throw err
+                }
+            }
+        }
+
+        val candidates = buildCandidateModels(modelName, discovered)
+        var lastError: Exception? = null
+
+        for ((index, candidate) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            try {
+                return@withContext executeGeminiRestWithThinkingFallback(
+                    apiKey = cleanKey,
+                    modelName = candidate,
+                    prompt = prompt,
+                    turboMode = turboMode
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiRestException) {
+                if (isNonRetryableAuthError(e.httpCode, e.message.orEmpty())) {
+                    throw e
+                }
+                Log.w(TAG, "REST model '$candidate' failed (HTTP ${e.httpCode}); failing over", e)
+                lastError = e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) {
+                    throw e
+                }
+                Log.w(TAG, "REST model '$candidate' hit transient error; failing over", e)
+                lastError = e
+            }
+            if (index < candidates.lastIndex) {
+                delay(300L)
+            }
+        }
+
+        // One final quick retry on the fastest candidate if all models hit temporary demand spike
+        if (candidates.isNotEmpty()) {
+            delay(650L)
+            try {
+                return@withContext executeGeminiRestWithThinkingFallback(
+                    apiKey = cleanKey,
+                    modelName = candidates.first(),
+                    prompt = prompt,
+                    turboMode = turboMode
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        throw lastError ?: IllegalStateException("All Gemini models are currently busy. Please try again.")
+    }
+
+    private fun executeGeminiRestWithThinkingFallback(
         apiKey: String,
         modelName: String,
         prompt: String,
         turboMode: Boolean
-    ): String = withContext(Dispatchers.IO) {
-        val targetModel = normalizeGeminiModelId(modelName)
-        try {
+    ): String {
+        return try {
             executeGeminiRestCall(
                 apiKey = apiKey,
-                modelName = targetModel,
+                modelName = modelName,
                 prompt = prompt,
                 turboMode = turboMode,
                 includeThinkingConfig = true
             )
-        } catch (e: IllegalStateException) {
+        } catch (e: GeminiRestException) {
             val msg = e.message.orEmpty().lowercase()
-            val retryWithoutThinking = "thinking" in msg
-            val retryDefaultModel = targetModel != DEFAULT_CUSTOM_GEMINI_MODEL &&
-                ("no longer available" in msg || "not found" in msg || "not supported" in msg || "deprecated" in msg)
-
-            when {
-                retryDefaultModel -> {
-                    Log.w(TAG, "Custom model '$targetModel' unavailable; falling back to $DEFAULT_CUSTOM_GEMINI_MODEL", e)
-                    executeGeminiRestCall(
-                        apiKey = apiKey,
-                        modelName = DEFAULT_CUSTOM_GEMINI_MODEL,
-                        prompt = prompt,
-                        turboMode = turboMode,
-                        includeThinkingConfig = true
-                    )
-                }
-                retryWithoutThinking -> {
-                    Log.w(TAG, "Model '$targetModel' rejected thinkingConfig; retrying without it", e)
-                    executeGeminiRestCall(
-                        apiKey = apiKey,
-                        modelName = targetModel,
-                        prompt = prompt,
-                        turboMode = turboMode,
-                        includeThinkingConfig = false
-                    )
-                }
-                else -> throw e
+            val isThinkingRejected = e.httpCode == 400 &&
+                ("thinking" in msg || "budget" in msg || "level" in msg)
+            if (isThinkingRejected) {
+                Log.w(TAG, "Model '$modelName' rejected thinkingConfig; retrying without it", e)
+                executeGeminiRestCall(
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    prompt = prompt,
+                    turboMode = turboMode,
+                    includeThinkingConfig = false
+                )
+            } else {
+                throw e
             }
         }
     }
@@ -418,12 +718,26 @@ class AkinatorAiEngine {
             put("responseSchema", schemaJson)
             put("maxOutputTokens", 4096)
             if (includeThinkingConfig) {
-                val level = when {
-                    modelName.contains("flash-lite", ignoreCase = true) -> "MINIMAL"
-                    turboMode -> "LOW"
-                    else -> "MEDIUM"
+                val lower = modelName.lowercase()
+                val thinkingObj = when {
+                    "2.5" in lower -> {
+                        val budget = when {
+                            "pro" in lower -> if (turboMode) 128 else 512
+                            turboMode || "flash-lite" in lower -> 0
+                            else -> 512
+                        }
+                        JSONObject().put("thinkingBudget", budget)
+                    }
+                    else -> {
+                        val level = when {
+                            "flash-lite" in lower -> "MINIMAL"
+                            turboMode -> "LOW"
+                            else -> "MEDIUM"
+                        }
+                        JSONObject().put("thinkingLevel", level)
+                    }
                 }
-                put("thinkingConfig", JSONObject().put("thinkingLevel", level))
+                put("thinkingConfig", thinkingObj)
             }
         }
 
@@ -456,12 +770,15 @@ class AkinatorAiEngine {
                 val msg = runCatching {
                     JSONObject(rawBody).optJSONObject("error")?.optString("message")
                 }.getOrNull()
-                throw IllegalStateException(msg?.takeIf { it.isNotBlank() }
-                    ?: "Gemini API error (HTTP ${response.code})")
+                throw GeminiRestException(
+                    httpCode = response.code,
+                    message = msg?.takeIf { it.isNotBlank() }
+                        ?: "Gemini API error (HTTP ${response.code})"
+                )
             }
             val root = JSONObject(rawBody)
             val candidates = root.optJSONArray("candidates")
-                ?: throw IllegalStateException("No response candidates from Gemini API.")
+                ?: throw GeminiRestException(500, "No response candidates from Gemini API.")
             val parts = candidates.optJSONObject(0)
                 ?.optJSONObject("content")
                 ?.optJSONArray("parts")
@@ -479,7 +796,7 @@ class AkinatorAiEngine {
                 parts?.optJSONObject(0)?.optString("text").orEmpty()
             }
             if (text.isBlank()) {
-                throw IllegalStateException("Gemini API returned empty content.")
+                throw GeminiRestException(500, "Gemini API returned empty content.")
             }
             text
         }

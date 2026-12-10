@@ -121,7 +121,14 @@ fun SettingsScreen(
         }
     }
 
-    val modelPresets = CUSTOM_GEMINI_MODEL_PRESETS
+    val modelPresets = remember(settings.availableCustomModels, settings.customModelName) {
+        val base = settings.availableCustomModels.ifEmpty { CUSTOM_GEMINI_MODEL_PRESETS }
+        if (settings.customModelName.isNotBlank() && settings.customModelName !in base) {
+            listOf(settings.customModelName) + base
+        } else {
+            base
+        }
+    }
     val questionLimits = remember { listOf(0, 25, 35, 50) }
 
     Column(
@@ -228,7 +235,11 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
-                    text = "Gemini Model (Custom Key)",
+                    text = if (settings.availableCustomModels.isNotEmpty()) {
+                        "Gemini Model (${settings.availableCustomModels.size} live models ready · auto-failover)"
+                    } else {
+                        "Gemini Model (Custom Key · auto-failover if busy)"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
