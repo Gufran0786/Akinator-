@@ -225,7 +225,7 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         if (qaHistory.isEmpty() || _uiState.value !is GameUiState.AskingQuestion) return
         val last = qaHistory.removeAt(qaHistory.lastIndex)
         currentQuestionText = last.question
-        currentReaction = "Rewinding one step…"
+        currentReaction = "Hold on, let's revisit that…"
         _uiState.value = GameUiState.AskingQuestion(
             questionNumber = last.number,
             question = last.question,
@@ -391,11 +391,18 @@ class MindGenieViewModel(application: Application) : AndroidViewModel(applicatio
         val mustAskBeforeGuess = !forceGuess &&
             qaCountAtLastWrongGuess >= 0 &&
             qaHistory.size <= qaCountAtLastWrongGuess
+        val genieThinkingPhrases = listOf(
+            "Reading your mind…",
+            "Gazing into the crystal ball…",
+            "Wait, let me think…",
+            "Summoning my next hunch…",
+            "Getting closer to your secret…"
+        )
         val statusMsg = when {
-            qaHistory.isEmpty() -> "Reading your aura…"
-            mustAskBeforeGuess -> "Refining clues from Q${qaHistory.size}…"
-            forceGuess -> "Locking in my final guess…"
-            else -> "Analyzing clue #${qaHistory.size}…"
+            qaHistory.isEmpty() -> "Reading your mind…"
+            mustAskBeforeGuess -> "Wait… let me look deeper!"
+            forceGuess -> "I know who it is…"
+            else -> genieThinkingPhrases[qaHistory.size % genieThinkingPhrases.size]
         }
 
         _uiState.value = GameUiState.ThinkingNext(

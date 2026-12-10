@@ -28,9 +28,18 @@ enum class GameCategory(val id: String, val label: String, val promptHint: Strin
 }
 
 enum class GameLanguage(val label: String, val instruction: String) {
-    ENGLISH("English", "Ask short, crystal-clear yes/no questions in natural English."),
-    HINGLISH("Hinglish", "Ask short, natural yes/no questions in conversational Hinglish (Hindi in Roman script mixed with simple English, e.g. 'Kya yeh character ek real insaan hai?'). Keep descriptions clear and fun."),
-    HINDI("हिन्दी", "Ask short, natural yes/no questions in clean conversational Hindi (Devanagari script, e.g. 'क्या यह किरदार एक असली इंसान है?'). Keep descriptions easy to read.")
+    ENGLISH(
+        "English",
+        "Speak strictly like the classic Akinator genie: short, personal, playful yes/no questions starting with 'Is your character...' or 'Does your character...' (never stiff or robotic AI phrasing)."
+    ),
+    HINGLISH(
+        "Hinglish",
+        "Speak strictly like a Desi Akinator genie in natural everyday Hinglish: punchy yes/no questions using 'Kya aapka character...' or 'Kya aapke character ke...' (e.g. 'Kya aapka character ladki hai?', 'Kya aapke character ke paas superpower hai?'). Write genieReaction in playful Hinglish too."
+    ),
+    HINDI(
+        "हिन्दी",
+        "Speak strictly like the Akinator genie in natural conversational Hindi (Devanagari): punchy yes/no questions using 'क्या आपका किरदार...' or 'क्या आपके किरदार के...' (e.g. 'क्या आपका किरदार असल ज़िंदगी में मौजूद है?'). Write genieReaction in playful Hindi too."
+    )
 }
 
 data class QuestionEntry(

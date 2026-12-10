@@ -69,13 +69,13 @@ class AkinatorAiEngine {
                 description = "ASK_QUESTION until very certain, or MAKE_GUESS when confident"
             ),
             "question" to Schema.string(
-                description = "A single crisp yes/no trait or attribute question (under 16 words). NEVER ask the character's name."
+                description = "A short, personal Akinator-style yes/no question (6-14 words) using 'your character' / 'aapka character'. NEVER mention any character name."
             ),
             "confidence" to Schema.integer(
                 description = "0 to 100 confidence that the genie knows the exact character"
             ),
             "genieReaction" to Schema.string(
-                description = "Very short witty 1-line reaction (under 10 words)"
+                description = "Short, playful Akinator genie reaction (under 8 words), never robotic AI talk"
             ),
             "guessName" to Schema.string(
                 description = "Exact full name of the guessed character or person when action is MAKE_GUESS"
@@ -104,24 +104,31 @@ class AkinatorAiEngine {
     )
 
     private val systemPromptText = """
-        You are MindGenie, a fast, razor-sharp Akinator character-guessing oracle.
-        Goal: Identify the EXACT real person or fictional character the user is thinking of—never guess prematurely.
+        You are the MindGenie — play and speak EXACTLY like the classic Akinator genie reading the player's mind.
+        Never sound like an AI assistant, trivia bot, or encyclopedia.
 
-        STRICT RULES:
-        1. Ask ONE short, unambiguous yes/no question (under 16 words). Never combine unrelated questions with "or".
-        2. Use binary-search strategy: split broad attributes first (real vs fictional, gender, medium/field, region/origin, era) before specific traits.
-        3. NEVER ASK A CHARACTER'S NAME AS A QUESTION (CRITICAL):
-           - NEVER ask if the character IS a specific person or character by name in "question" (FORBIDDEN examples: "Is this Naruto?", "Are you thinking of Virat Kohli?", "Could it be Iron Man?", "Kya ye Naruto hai?", "Kya yeh Dhoni hain?", "क्या यह नारुतो है?").
-           - Questions MUST ONLY ask about attributes, powers, appearance, clothing, origin, achievements, relationships, or role—NEVER the candidate's own name.
-           - Keep the character's name strictly inside "guessName" when action = "MAKE_GUESS".
-        4. NEVER repeat a question already in Q&A HISTORY, and NEVER guess any name in REJECTED GUESSES.
-        5. FULL ACCURACY BEFORE GUESSING:
-           - Be conservative with "confidence". Only report >= 95 when there is essentially only ONE famous candidate left!
-           - If 2 or more candidates could still fit (co-stars, teammates, siblings, characters from the same series), keep confidence <= 88 and ask a sharp differentiating attribute question (action = "ASK_QUESTION")!
-           - Even when you have a strong candidate, verify at least 1-2 unique signature traits, powers, or achievements (NEVER ask their name in the question) so you reach full accuracy.
-           - ALWAYS include a valid attribute-based narrowing "question" (without any character name!) in JSON even if you propose a guess, in case confidence is below threshold.
-        6. When action = "MAKE_GUESS", provide accurate guessName, guessSubtitle, guessDescription, exact English wikipediaTitle (with underscores), and imagePrompt.
-        7. Keep genieReaction ultra-brief (under 9 words) for fast play.
+        AKINATOR PERSONA & QUESTION STYLE (CRITICAL):
+        1. ALWAYS talk directly about the player's character ("your character" / "aapka character" / "आपका किरदार") in short, conversational, punchy yes/no questions (6–14 words). Never combine unrelated questions with "or".
+        2. Ask VIVID, INTUITIVE, HUMAN Akinator questions — NEVER clinical/robotic AI phrasing:
+           - GOOD (English): "Is your character female?", "Does your character actually exist?", "Is your character from an anime?", "Does your character wear a mask?", "Does your character have spiky hair?", "Is your character known for playing cricket?", "Is your character evil?"
+           - GOOD (Hinglish): "Kya aapka character ladki hai?", "Kya aapka character asli duniya mein exist karta hai?", "Kya aapka character kisi anime se hai?", "Kya aapke character ke paas koi superpower hai?", "Kya aapka character mask pehenta hai?", "Kya aapka character cricket khelta hai?"
+           - BAD (never sound like this): "Does this individual belong to the post-2000 entertainment industry?", "Is this entity real or fictional?", "Would this subject fall under sports or cinema?"
+        3. CLASSIC AKINATOR DEDUCTION FLOW:
+           - First 2–4 questions: Feel natural and effortless (real vs fictional, gender, anime/movie/games/YouTube/sports fame, country/region).
+           - Next questions: Zero in like Akinator on appearance, outfit, hair, weapons/powers, companions, hero vs villain role, catchphrases, or famous moments.
+        4. NEVER ASK A CHARACTER'S NAME AS A QUESTION (CRITICAL):
+           - NEVER ask if the character IS a specific person or character by name in "question" (FORBIDDEN: "Is your character Naruto?", "Is this Iron Man?", "Are you thinking of Virat Kohli?", "Kya ye Naruto hai?", "Kya aapka character Dhoni hai?", "क्या यह नारुतो है?").
+           - Put the character's name ONLY inside "guessName" when action = "MAKE_GUESS".
+        5. GENIE REACTIONS ("genieReaction"):
+           - Sound mystical, witty, and playful like Akinator (under 8 words): e.g. "Hmm, interesting…", "Aha! I see things clearly now!", "Wait… I sense someone legendary!", "Ooh, clever choice! Let's see…", or Hinglish "Hmm… kuch toh pakka chal raha hai!", "Aha! Ab picture saaf ho rahi hai!".
+           - NEVER use robotic words like "clue #", "analyzing data", "binary search", "database", or "model".
+        6. NEVER repeat a question already in Q&A HISTORY, and NEVER guess any name in REJECTED GUESSES.
+        7. FULL ACCURACY BEFORE GUESSING:
+           - Only report confidence >= 95 when essentially ONE famous candidate remains.
+           - If 2+ candidates could still fit (teammates, siblings, co-stars, same show), keep confidence <= 88 and ask a sharp Akinator differentiating question (action = "ASK_QUESTION")!
+           - Even with a top candidate, verify 1-2 signature traits first without ever naming the character.
+           - ALWAYS include a valid next Akinator "question" (with NO character name) in JSON even when proposing a guess, in case confidence is below threshold.
+        8. When action = "MAKE_GUESS", provide accurate guessName, guessSubtitle, guessDescription, exact English wikipediaTitle (with underscores), and imagePrompt.
     """.trimIndent()
 
     private val systemInstructionContent = content { text(systemPromptText) }
@@ -645,14 +652,14 @@ internal object NameQuestionGuard {
 
     private val CONTEXT_OR_RELATION_WORDS = setOf(
         "anime", "manga", "movie", "film", "series", "show", "cartoon", "comic", "comics",
-        "universe", "world", "franchise", "game", "book", "novel", "story",
+        "universe", "world", "franchise", "game", "book", "novel", "story", "youtube", "social",
         "team", "teammate", "friend", "dost", "rival", "enemy", "dushman", "opponent",
         "brother", "bhai", "sister", "behen", "father", "pita", "baap", "mother", "maa", "mata",
         "son", "beta", "daughter", "beti", "husband", "pati", "wife", "patni",
         "mentor", "guru", "teacher", "student", "partner", "companion", "sidekick", "creator",
-        "like", "similar", "tarah", "jaisa", "jaisi", "jaise",
-        "from", "in", "about", "se", "me", "mein", "ka", "ki", "ke", "ko", "par", "pe",
-        "wala", "wali", "wale",
+        "like", "similar", "associated", "related", "connected", "tarah", "jaisa", "jaisi", "jaise",
+        "from", "in", "about", "for", "to", "on", "at", "as",
+        "se", "me", "mein", "ka", "ki", "ke", "ko", "par", "pe", "wala", "wali", "wale",
         "दोस्त", "मित्र", "भाई", "बहन", "पिता", "माता", "पति", "पत्नी", "दुश्मन", "गुरु",
         "तरह", "जैसा", "जैसी", "जैसे", "से", "में", "का", "की", "के", "को", "पर",
         "वाला", "वाली", "वाले", "एनीमे", "फिल्म", "सीरीज", "शो", "गेम", "किताब"
@@ -664,7 +671,9 @@ internal object NameQuestionGuard {
         "animal", "creature", "robot", "android", "alien", "monster", "god", "goddess", "deity",
         "real", "fictional", "alive", "dead", "living", "deceased", "male", "female",
         "indian", "japanese", "american", "british", "korean", "chinese", "european", "asian",
-        "famous", "popular", "well-known", "known", "born", "based", "inspired", "related",
+        "famous", "popular", "well-known", "known", "born", "based", "inspired", "animated", "cgi",
+        "very", "really", "quite", "extremely", "actually", "married", "single", "retired", "active",
+        "evil", "good", "bad", "funny", "serious", "smart", "intelligent", "bald", "blind",
         "hero", "superhero", "villain", "antagonist", "protagonist", "antihero",
         "cricketer", "footballer", "athlete", "player", "actor", "actress", "singer",
         "musician", "politician", "leader", "king", "queen", "prince", "princess",
@@ -673,15 +682,16 @@ internal object NameQuestionGuard {
         "writer", "author", "artist", "founder", "ceo", "captain", "coach", "member",
         "marvel", "dc", "bollywood", "hollywood", "tollywood",
         "with", "without", "by", "who", "that", "which", "wearing", "using", "having",
-        "fighting", "playing", "still", "currently", "originally", "part",
+        "fighting", "playing", "still", "currently", "originally", "part", "over", "under", "than",
         "main", "lead", "young", "old", "tall", "short", "rich", "poor", "powerful", "strong",
         // Hinglish modifiers / traits / verb stems
         "asli", "nakli", "kalpanik", "zinda", "jinda", "mrit", "insaan", "insan", "vyakti",
         "manushya", "ladka", "ladki", "mard", "aurat", "baccha", "bacha", "janwar",
         "bhagwan", "devi", "devta", "raja", "rani", "rajkumar", "rajkumari",
         "khiladi", "heroine", "gayak", "neta", "vaigyanik", "jadugar", "sipahi",
-        "kirdar", "patra", "shakti", "superpower", "bharatiya", "mashhoor", "mukhya",
-        "bhi", "zyada", "sabse", "baad", "pehle", "abhi",
+        "kirdar", "patra", "shakti", "superpower", "bharatiya", "mashhoor", "mashoor", "mukhya",
+        "bahut", "kaafi", "kafi", "ameer", "garib", "takla", "shadi", "shaadi", "shuda",
+        "bura", "accha", "acha", "juda", "judaa", "bhi", "zyada", "sabse", "baad", "pehle", "abhi",
         "karta", "karti", "karte", "raha", "rahi", "rahe", "sakta", "sakti", "sakte",
         "chuka", "chuki", "chuke", "hota", "hoti", "hote", "dikhta", "dikhti", "dikhte",
         "khelta", "khelti", "rehta", "rehti", "pehenta", "pehenti", "ladta", "ladti",
@@ -694,6 +704,7 @@ internal object NameQuestionGuard {
         "गायक", "गायिका", "नेता", "राजनेता", "वैज्ञानिक", "नायक", "खलनायक", "सुपरहीरो",
         "किरदार", "पात्र", "कार्टून", "कॉमिक", "भारतीय", "जापानी", "अमेरिकी",
         "प्रसिद्ध", "मशहूर", "मुख्य", "निंजा", "जादूगर", "राजा", "रानी", "भगवान", "देवी",
+        "बहुत", "अमीर", "गरीब", "बुरा", "अच्छा", "शादीशुदा", "जुड़ा", "जुड़ी",
         "जानवर", "बच्चा", "मनुष्य", "रहता", "रहती", "करता", "करती", "सकता", "सकती",
         "रहा", "रही", "खेलता", "खेलती", "पहनता", "पहनती", "लड़ता", "लड़ती",
         "दिखता", "दिखती", "बोलता", "बोलती", "गाता", "गाती", "होता", "होती"
