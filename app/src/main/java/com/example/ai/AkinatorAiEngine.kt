@@ -1,0 +1,741 @@
+package com.example.ai
+
+import android.util.Log
+import com.example.data.AppSettings
+import com.example.model.AiTurnOutcome
+import com.example.model.CharacterGuess
+import com.example.model.GameCategory
+import com.example.model.GameLanguage
+import com.example.model.QuestionEntry
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+private const val TAG = "AkinatorAiEngine"
+private const val PRIMARY_TIMEOUT_MS = 20_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded",
+)
+
+class AkinatorAiEngine {
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val akinatorTurnSchema = Schema.obj(
+        properties = mapOf(
+            "action" to Schema.enumeration(
+                values = listOf("ASK_QUESTION", "MAKE_GUESS"),
+                description = "ASK_QUESTION until very certain, or MAKE_GUESS when confident"
+            ),
+            "question" to Schema.string(
+                description = "A single crisp yes/no trait or attribute question (under 16 words). NEVER ask the character's name."
+            ),
+            "confidence" to Schema.integer(
+                description = "0 to 100 confidence that the genie knows the exact character"
+            ),
+            "genieReaction" to Schema.string(
+                description = "Very short witty 1-line reaction (under 10 words)"
+            ),
+            "guessName" to Schema.string(
+                description = "Exact full name of the guessed character or person when action is MAKE_GUESS"
+            ),
+            "guessSubtitle" to Schema.string(
+                description = "Short franchise, universe, or profession label"
+            ),
+            "guessDescription" to Schema.string(
+                description = "Concise 2-sentence description of the character"
+            ),
+            "wikipediaTitle" to Schema.string(
+                description = "Exact English Wikipedia page title with underscores, e.g. Virat_Kohli or Spider-Man"
+            ),
+            "imagePrompt" to Schema.string(
+                description = "Detailed visual portrait prompt describing this character"
+            )
+        ),
+        optionalProperties = listOf(
+            "question",
+            "guessName",
+            "guessSubtitle",
+            "guessDescription",
+            "wikipediaTitle",
+            "imagePrompt"
+        )
+    )
+
+    private val systemPromptText = """
+        You are MindGenie, a fast, razor-sharp Akinator character-guessing oracle.
+        Goal: Identify the EXACT real person or fictional character the user is thinking of—never guess prematurely.
+
+        STRICT RULES:
+        1. Ask ONE short, unambiguous yes/no question (under 16 words). Never combine unrelated questions with "or".
+        2. Use binary-search strategy: split broad attributes first (real vs fictional, gender, medium/field, region/origin, era) before specific traits.
+        3. NEVER ASK A CHARACTER'S NAME AS A QUESTION (CRITICAL):
+           - NEVER ask if the character IS a specific person or character by name in "question" (FORBIDDEN examples: "Is this Naruto?", "Are you thinking of Virat Kohli?", "Could it be Iron Man?", "Kya ye Naruto hai?", "Kya yeh Dhoni hain?", "क्या यह नारुतो है?").
+           - Questions MUST ONLY ask about attributes, powers, appearance, clothing, origin, achievements, relationships, or role—NEVER the candidate's own name.
+           - Keep the character's name strictly inside "guessName" when action = "MAKE_GUESS".
+        4. NEVER repeat a question already in Q&A HISTORY, and NEVER guess any name in REJECTED GUESSES.
+        5. FULL ACCURACY BEFORE GUESSING:
+           - Be conservative with "confidence". Only report >= 95 when there is essentially only ONE famous candidate left!
+           - If 2 or more candidates could still fit (co-stars, teammates, siblings, characters from the same series), keep confidence <= 88 and ask a sharp differentiating attribute question (action = "ASK_QUESTION")!
+           - Even when you have a strong candidate, verify at least 1-2 unique signature traits, powers, or achievements (NEVER ask their name in the question) so you reach full accuracy.
+           - ALWAYS include a valid attribute-based narrowing "question" (without any character name!) in JSON even if you propose a guess, in case confidence is below threshold.
+        6. When action = "MAKE_GUESS", provide accurate guessName, guessSubtitle, guessDescription, exact English wikipediaTitle (with underscores), and imagePrompt.
+        7. Keep genieReaction ultra-brief (under 9 words) for fast play.
+    """.trimIndent()
+
+    private val systemInstructionContent = content { text(systemPromptText) }
+
+    private fun buildConfig(level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = akinatorTurnSchema
+        maxOutputTokens = 2048
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private val fastFirebaseModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = buildConfig(ThinkingLevel.MINIMAL),
+            systemInstruction = systemInstructionContent
+        )
+    }
+
+    private val accurateFirebaseModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = buildConfig(ThinkingLevel.LOW),
+            systemInstruction = systemInstructionContent
+        )
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary model hit transient error; falling back", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    suspend fun nextTurn(
+        category: GameCategory,
+        language: GameLanguage,
+        history: List<QuestionEntry>,
+        wrongGuesses: List<String>,
+        settings: AppSettings,
+        forceGuess: Boolean = false,
+        mustAskBeforeGuess: Boolean = false
+    ): AiTurnOutcome {
+        val basePrompt = buildTurnPrompt(
+            category = category,
+            language = language,
+            history = history,
+            wrongGuesses = wrongGuesses,
+            learnedCharacters = settings.learnedCharacters,
+            accuracyThreshold = settings.accuracyThreshold,
+            forceGuess = forceGuess,
+            mustAskBeforeGuess = mustAskBeforeGuess
+        )
+
+        var currentPrompt = basePrompt
+        repeat(3) { attempt ->
+            val result = executeTurnPrompt(
+                prompt = currentPrompt,
+                settings = settings,
+                answeredCount = history.size,
+                accuracyThreshold = settings.accuracyThreshold,
+                forceGuess = forceGuess,
+                mustAskBeforeGuess = mustAskBeforeGuess
+            )
+            if (result.outcome != null) {
+                return result.outcome
+            }
+            val rejectedQuestion = result.rejectedDirectNameQuestion
+            currentPrompt = buildString {
+                appendLine(basePrompt)
+                appendLine()
+                if (rejectedQuestion != null) {
+                    appendLine(
+                        "CORRECTION (Attempt ${attempt + 2}): You asked \"$rejectedQuestion\", which directly asks for a character or person's name. NEVER ask any character or person's name inside \"question\"! Set action = \"ASK_QUESTION\" and ask ONLY about a distinct trait, power, outfit, origin, relationship, or achievement."
+                    )
+                } else {
+                    appendLine(
+                        "CORRECTION (Attempt ${attempt + 2}): Do NOT guess yet! Set action = \"ASK_QUESTION\" and ask ONE brand-new differentiating yes/no attribute question (never a character name) to reach ${settings.accuracyThreshold}% full accuracy."
+                    )
+                }
+            }
+        }
+        throw IllegalStateException("AI could not generate the next narrowing question.")
+    }
+
+    private data class ParsedTurnResult(
+        val outcome: AiTurnOutcome?,
+        val rejectedDirectNameQuestion: String? = null
+    )
+
+    private suspend fun executeTurnPrompt(
+        prompt: String,
+        settings: AppSettings,
+        answeredCount: Int,
+        accuracyThreshold: Int,
+        forceGuess: Boolean,
+        mustAskBeforeGuess: Boolean
+    ): ParsedTurnResult {
+        val jsonString = if (settings.useCustomApiKey && settings.customApiKey.isNotBlank()) {
+            callGeminiRestApi(
+                apiKey = settings.customApiKey,
+                modelName = settings.customModelName.ifBlank { "gemini-2.5-flash" },
+                prompt = prompt,
+                turboMode = settings.turboMode
+            )
+        } else {
+            val primary = if (settings.turboMode) fastFirebaseModel else accurateFirebaseModel
+            val fallback = if (settings.turboMode) accurateFirebaseModel else fastFirebaseModel
+            runWithFallback(primary = primary, fallback = fallback) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                    }
+                }
+                buffer.toString()
+            }
+        }
+
+        if (jsonString.isBlank()) {
+            throw IllegalStateException("AI returned an empty response.")
+        }
+
+        return parseTurnJson(
+            rawJson = jsonString,
+            answeredCount = answeredCount,
+            accuracyThreshold = accuracyThreshold,
+            forceGuess = forceGuess,
+            mustAskBeforeGuess = mustAskBeforeGuess
+        )
+    }
+
+    suspend fun testUserApiKey(apiKey: String, modelName: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val cleanKey = apiKey.trim()
+            if (cleanKey.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Please enter an API key first."))
+            }
+            val targetModel = modelName.trim().ifBlank { "gemini-2.5-flash" }
+            try {
+                val payload = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", "Reply with OK"))
+                            )
+                        )
+                    )
+                    put(
+                        "generationConfig",
+                        JSONObject().put("maxOutputTokens", 16)
+                    )
+                }
+                val request = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/models/$targetModel:generateContent")
+                    .header("x-goog-api-key", cleanKey)
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val errMsg = runCatching {
+                            JSONObject(bodyStr).optJSONObject("error")?.optString("message")
+                        }.getOrNull()
+                        return@withContext Result.failure(
+                            IllegalStateException(errMsg?.takeIf { it.isNotBlank() }
+                                ?: "HTTP ${response.code}: Invalid key or model.")
+                        )
+                    }
+                    Result.success("Connected to $targetModel successfully!")
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    private suspend fun callGeminiRestApi(
+        apiKey: String,
+        modelName: String,
+        prompt: String,
+        turboMode: Boolean
+    ): String = withContext(Dispatchers.IO) {
+        val schemaJson = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("action", JSONObject().apply {
+                    put("type", "STRING")
+                    put("enum", JSONArray().put("ASK_QUESTION").put("MAKE_GUESS"))
+                })
+                put("question", JSONObject().put("type", "STRING"))
+                put("confidence", JSONObject().put("type", "INTEGER"))
+                put("genieReaction", JSONObject().put("type", "STRING"))
+                put("guessName", JSONObject().put("type", "STRING"))
+                put("guessSubtitle", JSONObject().put("type", "STRING"))
+                put("guessDescription", JSONObject().put("type", "STRING"))
+                put("wikipediaTitle", JSONObject().put("type", "STRING"))
+                put("imagePrompt", JSONObject().put("type", "STRING"))
+            })
+            put("required", JSONArray().put("action").put("confidence").put("genieReaction"))
+        }
+
+        val genConfig = JSONObject().apply {
+            put("responseMimeType", "application/json")
+            put("responseSchema", schemaJson)
+            put("maxOutputTokens", 1024)
+            if (modelName.contains("2.5")) {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", if (turboMode) 0 else 512))
+            }
+        }
+
+        val requestBody = JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPromptText)))
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", prompt))
+                    )
+                )
+            )
+            put("generationConfig", genConfig)
+        }
+
+        val request = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent")
+            .header("x-goog-api-key", apiKey.trim())
+            .post(requestBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val rawBody = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val msg = runCatching {
+                    JSONObject(rawBody).optJSONObject("error")?.optString("message")
+                }.getOrNull()
+                throw IllegalStateException(msg?.takeIf { it.isNotBlank() }
+                    ?: "Gemini API error (HTTP ${response.code})")
+            }
+            val root = JSONObject(rawBody)
+            val candidates = root.optJSONArray("candidates")
+                ?: throw IllegalStateException("No response candidates from Gemini API.")
+            val parts = candidates.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+            val text = parts?.optJSONObject(0)?.optString("text").orEmpty()
+            if (text.isBlank()) {
+                throw IllegalStateException("Gemini API returned empty content.")
+            }
+            text
+        }
+    }
+
+    private fun buildTurnPrompt(
+        category: GameCategory,
+        language: GameLanguage,
+        history: List<QuestionEntry>,
+        wrongGuesses: List<String>,
+        learnedCharacters: List<String>,
+        accuracyThreshold: Int,
+        forceGuess: Boolean,
+        mustAskBeforeGuess: Boolean
+    ): String = buildString {
+        appendLine("CONTEXT:")
+        appendLine("- Universe: ${category.label} (${category.promptHint})")
+        appendLine("- Language: ${language.instruction}")
+        appendLine("- Target accuracy threshold to MAKE_GUESS: $accuracyThreshold%")
+        appendLine("- Questions answered: ${history.size}")
+        if (wrongGuesses.isNotEmpty()) {
+            appendLine("- REJECTED GUESSES (all wrong — never guess these again): ${wrongGuesses.joinToString(", ")}")
+        }
+        if (learnedCharacters.isNotEmpty()) {
+            appendLine("- Characters user previously taught Genie (consider if clues strongly align): ${learnedCharacters.joinToString(", ")}")
+        }
+        if (forceGuess) {
+            appendLine("- FINAL ROUND: Set action = \"MAKE_GUESS\" with your best candidate now.")
+        }
+        if (mustAskBeforeGuess && !forceGuess) {
+            val lastWrong = wrongGuesses.lastOrNull() ?: "the last guess"
+            appendLine("- CONTINUE AFTER WRONG GUESS: The user said \"$lastWrong\" was WRONG. Continue right from Q${history.size}, re-check all Q&A clues above, set action = \"ASK_QUESTION\", and ask ONE sharp differentiating attribute question before guessing again.")
+        }
+        appendLine()
+        if (history.isEmpty()) {
+            appendLine("Ask your first sharp opening question (action = \"ASK_QUESTION\").")
+        } else {
+            appendLine("Q&A HISTORY:")
+            history.forEach { entry ->
+                appendLine("Q${entry.number}: ${entry.question} -> ${entry.answer?.aiValue ?: "Unknown"}")
+            }
+            appendLine()
+            appendLine(
+                "Keep asking sharp yes/no attribute questions (action = \"ASK_QUESTION\", NEVER ask the character's name like 'Is this X?' or 'Kya ye X hai?') until confidence >= $accuracyThreshold% AND at least 8 questions have been asked (unless 99%+ certain). Never guess if any ambiguity remains."
+            )
+        }
+    }
+
+    private fun parseTurnJson(
+        rawJson: String,
+        answeredCount: Int,
+        accuracyThreshold: Int,
+        forceGuess: Boolean,
+        mustAskBeforeGuess: Boolean
+    ): ParsedTurnResult {
+        val json = JSONObject(rawJson)
+        val action = json.optString("action", "ASK_QUESTION")
+        val confidence = json.optInt("confidence", 20).coerceIn(0, 100)
+        val reaction = json.optString("genieReaction", "Tracing the clues…")
+        val backupQuestion = json.optString("question").trim()
+        val candidateGuessName = json.optString("guessName").trim()
+
+        val minQuestionsForGuess = if (accuracyThreshold >= 95) 8 else 6
+        val allowGuess = forceGuess || (
+            !mustAskBeforeGuess &&
+                confidence >= accuracyThreshold &&
+                (answeredCount >= minQuestionsForGuess || confidence >= 99)
+            )
+
+        return when {
+            action == "MAKE_GUESS" && allowGuess && candidateGuessName.isNotBlank() -> {
+                ParsedTurnResult(
+                    outcome = AiTurnOutcome.MakeGuess(
+                        guess = CharacterGuess(
+                            name = candidateGuessName,
+                            subtitle = json.optString("guessSubtitle", "Character"),
+                            description = json.optString("guessDescription", ""),
+                            wikipediaTitle = json.optString(
+                                "wikipediaTitle",
+                                candidateGuessName.replace(' ', '_')
+                            ),
+                            imagePrompt = json.optString("imagePrompt", ""),
+                            confidence = confidence.coerceAtLeast(accuracyThreshold),
+                            questionsAsked = answeredCount
+                        ),
+                        reaction = reaction
+                    )
+                )
+            }
+            backupQuestion.isNotBlank() -> {
+                if (NameQuestionGuard.looksLikeDirectNameQuestion(backupQuestion, candidateGuessName)) {
+                    Log.w(TAG, "Rejected direct name question: $backupQuestion")
+                    ParsedTurnResult(
+                        outcome = null,
+                        rejectedDirectNameQuestion = backupQuestion
+                    )
+                } else {
+                    ParsedTurnResult(
+                        outcome = AiTurnOutcome.AskQuestion(
+                            question = backupQuestion,
+                            confidence = confidence.coerceAtMost(accuracyThreshold - 1).coerceAtLeast(0),
+                            reaction = reaction
+                        )
+                    )
+                }
+            }
+            forceGuess && candidateGuessName.isNotBlank() -> {
+                ParsedTurnResult(
+                    outcome = AiTurnOutcome.MakeGuess(
+                        guess = CharacterGuess(
+                            name = candidateGuessName,
+                            subtitle = json.optString("guessSubtitle", "Character"),
+                            description = json.optString("guessDescription", ""),
+                            wikipediaTitle = json.optString(
+                                "wikipediaTitle",
+                                candidateGuessName.replace(' ', '_')
+                            ),
+                            imagePrompt = json.optString("imagePrompt", ""),
+                            confidence = confidence,
+                            questionsAsked = answeredCount
+                        ),
+                        reaction = reaction
+                    )
+                )
+            }
+            else -> ParsedTurnResult(outcome = null)
+        }
+    }
+}
+
+internal object NameQuestionGuard {
+
+    private val TRAILING_PUNCT_REGEX = Regex("[?!।.]+$")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    private val ENGLISH_IDENTITY_REGEX = Regex(
+        pattern = "^(?:is\\s+(?:this|it|he|she|the\\s+character|your\\s+character)|are\\s+you\\s+thinking\\s+(?:of|about)|could\\s+(?:this|it|he|she)\\s+be|do\\s+you\\s+mean)\\s+(.+)$",
+        option = RegexOption.IGNORE_CASE
+    )
+    private val ENGLISH_EXPLICIT_NAME_REGEX = Regex(
+        pattern = "^(?:is\\s+(?:the|your|his|her|their)\\s+character'?s\\s+name|is\\s+(?:his|her|their)\\s+name)\\s+(?!starting|beginning|ending|containing|short|long|real|fake|famous)(.+)$",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val HINGLISH_THINKING_REGEX = Regex(
+        pattern = "^kya\\s+aap\\s+(.+?)\\s+(?:ke\\s+baare\\s+(?:mein|me)|ko)\\s+soch\\s+rahe(?:\\s+hain?)?$",
+        option = RegexOption.IGNORE_CASE
+    )
+    private val HINGLISH_EXPLICIT_NAME_REGEX = Regex(
+        pattern = "^kya\\s+(?:inka|unka|iska|uska|aapke\\s+character\\s+ka|character\\s+ka)\\s+(?:naam|name)\\s+(.+?)(?:\\s+(?:hai|hain|h))?$",
+        option = RegexOption.IGNORE_CASE
+    )
+    private val HINGLISH_IDENTITY_REGEX = Regex(
+        pattern = "^kya\\s+(?:yeh|ye|woh|wo|he|she|ye\\s+character|yeh\\s+character|aapka\\s+character|aapka\\s+matlab)\\s+(.+?)\\s+(?:hai|hain|h|ho\\s+sakta\\s+hai|ho\\s+sakti\\s+hai)$",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val HINDI_THINKING_REGEX = Regex(
+        pattern = "^क्या\\s+आप\\s+(.+?)\\s+के\\s+बारे\\s+में\\s+सोच\\s+रहे(?:\\s+हैं?)?$"
+    )
+    private val HINDI_EXPLICIT_NAME_REGEX = Regex(
+        pattern = "^क्या\\s+(?:इनका|उनका|इसका|उसका|आपके\\s+किरदार\\s+का)\\s+नाम\\s+(.+?)(?:\\s+हैं?)?$"
+    )
+    private val HINDI_IDENTITY_REGEX = Regex(
+        pattern = "^क्या\\s+(?:यह|ये|वह|वो|यह\\s+किरदार|आपका\\s+किरदार|आपका\\s+मतलब)\\s+(.+?)\\s+(?:हैं?|हो\\s+सकते\\s+हैं?|हो\\s+सकती\\s+है)$"
+    )
+
+    private val ENGLISH_DETERMINERS = setOf("a", "an", "someone", "anyone", "somebody", "anybody")
+    private val HINGLISH_INDEFINITE = setOf("ek", "koi", "kisi", "एक", "कोई", "किसी")
+
+    private val CONTEXT_OR_RELATION_WORDS = setOf(
+        "anime", "manga", "movie", "film", "series", "show", "cartoon", "comic", "comics",
+        "universe", "world", "franchise", "game", "book", "novel", "story",
+        "team", "teammate", "friend", "dost", "rival", "enemy", "dushman", "opponent",
+        "brother", "bhai", "sister", "behen", "father", "pita", "baap", "mother", "maa", "mata",
+        "son", "beta", "daughter", "beti", "husband", "pati", "wife", "patni",
+        "mentor", "guru", "teacher", "student", "partner", "companion", "sidekick", "creator",
+        "like", "similar", "tarah", "jaisa", "jaisi", "jaise",
+        "from", "in", "about", "se", "me", "mein", "ka", "ki", "ke", "ko", "par", "pe",
+        "wala", "wali", "wale",
+        "दोस्त", "मित्र", "भाई", "बहन", "पिता", "माता", "पति", "पत्नी", "दुश्मन", "गुरु",
+        "तरह", "जैसा", "जैसी", "जैसे", "से", "में", "का", "की", "के", "को", "पर",
+        "वाला", "वाली", "वाले", "एनीमे", "फिल्म", "सीरीज", "शो", "गेम", "किताब"
+    )
+
+    private val GENERIC_TRAIT_OR_CATEGORY_WORDS = CONTEXT_OR_RELATION_WORDS + setOf(
+        // English modifiers / traits / roles / verbs
+        "the", "one", "person", "character", "human", "man", "woman", "boy", "girl", "kid", "child",
+        "animal", "creature", "robot", "android", "alien", "monster", "god", "goddess", "deity",
+        "real", "fictional", "alive", "dead", "living", "deceased", "male", "female",
+        "indian", "japanese", "american", "british", "korean", "chinese", "european", "asian",
+        "famous", "popular", "well-known", "known", "born", "based", "inspired", "related",
+        "hero", "superhero", "villain", "antagonist", "protagonist", "antihero",
+        "cricketer", "footballer", "athlete", "player", "actor", "actress", "singer",
+        "musician", "politician", "leader", "king", "queen", "prince", "princess",
+        "wizard", "witch", "ninja", "shinobi", "pirate", "samurai", "knight", "warrior",
+        "soldier", "doctor", "scientist", "detective", "youtuber", "streamer", "gamer",
+        "writer", "author", "artist", "founder", "ceo", "captain", "coach", "member",
+        "marvel", "dc", "bollywood", "hollywood", "tollywood",
+        "with", "without", "by", "who", "that", "which", "wearing", "using", "having",
+        "fighting", "playing", "still", "currently", "originally", "part",
+        "main", "lead", "young", "old", "tall", "short", "rich", "poor", "powerful", "strong",
+        // Hinglish modifiers / traits / verb stems
+        "asli", "nakli", "kalpanik", "zinda", "jinda", "mrit", "insaan", "insan", "vyakti",
+        "manushya", "ladka", "ladki", "mard", "aurat", "baccha", "bacha", "janwar",
+        "bhagwan", "devi", "devta", "raja", "rani", "rajkumar", "rajkumari",
+        "khiladi", "heroine", "gayak", "neta", "vaigyanik", "jadugar", "sipahi",
+        "kirdar", "patra", "shakti", "superpower", "bharatiya", "mashhoor", "mukhya",
+        "bhi", "zyada", "sabse", "baad", "pehle", "abhi",
+        "karta", "karti", "karte", "raha", "rahi", "rahe", "sakta", "sakti", "sakte",
+        "chuka", "chuki", "chuke", "hota", "hoti", "hote", "dikhta", "dikhti", "dikhte",
+        "khelta", "khelti", "rehta", "rehti", "pehenta", "pehenti", "ladta", "ladti",
+        "udta", "udti", "gaata", "gaati", "rakhta", "rakhti", "aata", "aati",
+        "jaata", "jaati", "bolta", "bolti", "maarta", "maarti", "banata", "banati",
+        "chalata", "chalati", "pehnata", "use", "karne", "khelne",
+        // Hindi Devanagari modifiers / traits / verb stems
+        "असली", "काल्पनिक", "इंसान", "व्यक्ति", "लड़का", "लड़की", "पुरुष", "महिला",
+        "जीवित", "ज़िंदा", "जिंदा", "मृत", "खिलाड़ी", "क्रिकेटर", "अभिनेता", "अभिनेत्री",
+        "गायक", "गायिका", "नेता", "राजनेता", "वैज्ञानिक", "नायक", "खलनायक", "सुपरहीरो",
+        "किरदार", "पात्र", "कार्टून", "कॉमिक", "भारतीय", "जापानी", "अमेरिकी",
+        "प्रसिद्ध", "मशहूर", "मुख्य", "निंजा", "जादूगर", "राजा", "रानी", "भगवान", "देवी",
+        "जानवर", "बच्चा", "मनुष्य", "रहता", "रहती", "करता", "करती", "सकता", "सकती",
+        "रहा", "रही", "खेलता", "खेलती", "पहनता", "पहनती", "लड़ता", "लड़ती",
+        "दिखता", "दिखती", "बोलता", "बोलती", "गाता", "गाती", "होता", "होती"
+    )
+
+    private val GUESS_NAME_STOPWORDS = setOf(
+        "the", "mr", "mrs", "ms", "dr", "sir", "lord", "king", "queen", "captain", "professor", "shri"
+    )
+
+    private val QUESTION_VERBS_OR_STARTERS = setOf(
+        "is", "are", "was", "were", "do", "does", "did", "has", "have", "can", "could",
+        "will", "would", "kya", "क्या"
+    )
+
+    fun looksLikeDirectNameQuestion(question: String, guessName: String? = null): Boolean {
+        val cleaned = question.trim()
+            .replace(TRAILING_PUNCT_REGEX, "")
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
+        if (cleaned.isBlank()) return false
+
+        val tokensLower = cleaned.lowercase().split(" ").filter { it.isNotBlank() }
+
+        // 1. Cross-check against candidate guessName if the AI supplied one in the same JSON turn.
+        val cleanGuess = guessName?.trim().orEmpty()
+        if (cleanGuess.length >= 3) {
+            val lowerQuestion = cleaned.lowercase()
+            val hasContextOrRelation = tokensLower.any { it in CONTEXT_OR_RELATION_WORDS }
+            val nameTokens = cleanGuess.lowercase()
+                .split(Regex("[\\s._-]+"))
+                .filter { it.length >= 3 && it !in GUESS_NAME_STOPWORDS }
+            val fullNameMentioned = cleanGuess.lowercase() in lowerQuestion
+            val partMentionedInIdentity = nameTokens.any { token ->
+                Regex("\\b${Regex.escape(token)}\\b").containsMatchIn(lowerQuestion)
+            }
+            if ((fullNameMentioned || partMentionedInIdentity) && !hasContextOrRelation) {
+                return true
+            }
+        }
+
+        // 2. Explicit "What/Is his name X?" checks
+        val explicitNameMatch = ENGLISH_EXPLICIT_NAME_REGEX.find(cleaned)
+            ?: HINGLISH_EXPLICIT_NAME_REGEX.find(cleaned)
+            ?: HINDI_EXPLICIT_NAME_REGEX.find(cleaned)
+        if (explicitNameMatch != null) {
+            val candidate = explicitNameMatch.groupValues[1].trim()
+            if (isLikelyProperNamePhrase(candidate)) return true
+        }
+
+        // 3. Thinking-of / direct identity question checks across English, Hinglish, and Hindi
+        val identityCandidate = ENGLISH_IDENTITY_REGEX.find(cleaned)?.groupValues?.get(1)
+            ?: HINGLISH_THINKING_REGEX.find(cleaned)?.groupValues?.get(1)
+            ?: HINGLISH_IDENTITY_REGEX.find(cleaned)?.groupValues?.get(1)
+            ?: HINDI_THINKING_REGEX.find(cleaned)?.groupValues?.get(1)
+            ?: HINDI_IDENTITY_REGEX.find(cleaned)?.groupValues?.get(1)
+
+        if (identityCandidate != null) {
+            return isLikelyProperNamePhrase(identityCandidate)
+        }
+
+        // 4. Bare 1-3 word name-only questions like "Naruto?" or "Virat Kohli?"
+        if (tokensLower.size in 1..3 &&
+            tokensLower.none { it in QUESTION_VERBS_OR_STARTERS } &&
+            !tokensLower.all { it in GENERIC_TRAIT_OR_CATEGORY_WORDS }
+        ) {
+            return true
+        }
+
+        return false
+    }
+
+    private fun isLikelyProperNamePhrase(rawCandidate: String): Boolean {
+        val candidate = rawCandidate.trim().replace(WHITESPACE_REGEX, " ")
+        if (candidate.isBlank()) return false
+
+        val words = candidate.split(" ").filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 5) return false
+
+        val lowerWords = words.map { it.lowercase().trim(',', '"', '\'', '(', ')') }
+        val firstWord = lowerWords.first()
+        val lastWord = lowerWords.last()
+
+        // Indefinite phrases ("a superhero", "ek ninja", "koi cricketer", "एक इंसान") are category questions.
+        if (firstWord in ENGLISH_DETERMINERS || firstWord in HINGLISH_INDEFINITE) {
+            return false
+        }
+
+        // Phrases containing relational/prepositional/verb/context markers are trait questions.
+        if (lowerWords.any { it in CONTEXT_OR_RELATION_WORDS } || lastWord in CONTEXT_OR_RELATION_WORDS) {
+            return false
+        }
+
+        // Purely generic traits or verbs ("real", "asli insaan", "cricket khelta", "fictional character") are allowed.
+        if (lowerWords.all { it in GENERIC_TRAIT_OR_CATEGORY_WORDS }) {
+            return false
+        }
+        val hinglishOrHindiVerbs = setOf(
+            "karta", "karti", "karte", "raha", "rahi", "rahe", "sakta", "sakti", "sakte",
+            "khelta", "khelti", "rehta", "rehti", "pehenta", "pehenti", "ladta", "ladti",
+            "dikhta", "dikhti", "bolta", "bolti", "gaata", "gaati", "hota", "hoti",
+            "रहता", "रहती", "करता", "करती", "सकता", "सकती", "रहा", "रही",
+            "खेलता", "खेलती", "पहनता", "पहनती", "लड़ता", "लड़ती", "दिखता", "दिखती",
+            "बोलता", "बोलती", "गाता", "गाती", "होता", "होती"
+        )
+        if (lowerWords.any { it in hinglishOrHindiVerbs }) {
+            return false
+        }
+
+        // Remaining short noun phrases (e.g., "Naruto", "Iron Man", "Virat Kohli", "The Rock", "नारुतो") are direct name guesses.
+        return true
+    }
+}

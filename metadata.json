@@ -1,0 +1,6 @@
+{
+  "name": "MindGenie",
+  "description": "An AI-powered character guessing game where a mystical genie asks smart questions and reveals your character with an image.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
