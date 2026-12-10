@@ -17,10 +17,33 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
     name = "mindgenie_settings"
 )
 
+const val DEFAULT_CUSTOM_GEMINI_MODEL = "gemini-3.8-flash"
+
+val CUSTOM_GEMINI_MODEL_PRESETS = listOf(
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen"
+)
+
+fun normalizeGeminiModelId(rawModel: String?): String {
+    val cleaned = rawModel.orEmpty().trim().removePrefix("models/")
+    if (cleaned.isBlank()) return DEFAULT_CUSTOM_GEMINI_MODEL
+    val lower = cleaned.lowercase()
+    return when {
+        lower == "gemini-2.5-flash-lite" -> "gemini-3.5-flash-lite"
+        lower == "gemini-2.5-pro" -> "gemini-4-hydrogen"
+        lower.startsWith("gemini-1.") ||
+            lower.startsWith("gemini-2.0") ||
+            lower.startsWith("gemini-2.5") ||
+            lower == "gemini-pro" -> DEFAULT_CUSTOM_GEMINI_MODEL
+        else -> cleaned
+    }
+}
+
 data class AppSettings(
     val useCustomApiKey: Boolean = false,
     val customApiKey: String = "",
-    val customModelName: String = "gemini-2.5-flash",
+    val customModelName: String = DEFAULT_CUSTOM_GEMINI_MODEL,
     val turboMode: Boolean = true,
     val accuracyThreshold: Int = 97,
     val maxQuestions: Int = 0,
@@ -60,7 +83,7 @@ class SettingsRepository(private val context: Context) {
         AppSettings(
             useCustomApiKey = prefs[Keys.USE_CUSTOM_API_KEY] ?: false,
             customApiKey = prefs[Keys.CUSTOM_API_KEY] ?: "",
-            customModelName = prefs[Keys.CUSTOM_MODEL_NAME] ?: "gemini-2.5-flash",
+            customModelName = normalizeGeminiModelId(prefs[Keys.CUSTOM_MODEL_NAME]),
             turboMode = prefs[Keys.TURBO_MODE] ?: true,
             accuracyThreshold = (prefs[Keys.ACCURACY_THRESHOLD] ?: 97).coerceIn(85, 100),
             maxQuestions = if (rawMaxQ == 0) 0 else rawMaxQ.coerceIn(15, 60),
@@ -97,7 +120,9 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setCustomModelName(model: String) {
-        context.settingsDataStore.edit { it[Keys.CUSTOM_MODEL_NAME] = model.trim() }
+        context.settingsDataStore.edit {
+            it[Keys.CUSTOM_MODEL_NAME] = normalizeGeminiModelId(model)
+        }
     }
 
     suspend fun setTurboMode(enabled: Boolean) {

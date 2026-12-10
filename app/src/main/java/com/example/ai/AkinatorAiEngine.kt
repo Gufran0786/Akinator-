@@ -2,6 +2,8 @@ package com.example.ai
 
 import android.util.Log
 import com.example.data.AppSettings
+import com.example.data.DEFAULT_CUSTOM_GEMINI_MODEL
+import com.example.data.normalizeGeminiModelId
 import com.example.model.AiTurnOutcome
 import com.example.model.CharacterGuess
 import com.example.model.GameCategory
@@ -252,7 +254,7 @@ class AkinatorAiEngine {
         val jsonString = if (settings.useCustomApiKey && settings.customApiKey.isNotBlank()) {
             callGeminiRestApi(
                 apiKey = settings.customApiKey,
-                modelName = settings.customModelName.ifBlank { "gemini-2.5-flash" },
+                modelName = normalizeGeminiModelId(settings.customModelName),
                 prompt = prompt,
                 turboMode = settings.turboMode
             )
@@ -290,7 +292,7 @@ class AkinatorAiEngine {
             if (cleanKey.isEmpty()) {
                 return@withContext Result.failure(IllegalArgumentException("Please enter an API key first."))
             }
-            val targetModel = modelName.trim().ifBlank { "gemini-2.5-flash" }
+            val targetModel = normalizeGeminiModelId(modelName)
             try {
                 val payload = JSONObject().apply {
                     put(
@@ -304,7 +306,7 @@ class AkinatorAiEngine {
                     )
                     put(
                         "generationConfig",
-                        JSONObject().put("maxOutputTokens", 16)
+                        JSONObject().put("maxOutputTokens", 32)
                     )
                 }
                 val request = Request.Builder()
@@ -337,6 +339,54 @@ class AkinatorAiEngine {
         prompt: String,
         turboMode: Boolean
     ): String = withContext(Dispatchers.IO) {
+        val targetModel = normalizeGeminiModelId(modelName)
+        try {
+            executeGeminiRestCall(
+                apiKey = apiKey,
+                modelName = targetModel,
+                prompt = prompt,
+                turboMode = turboMode,
+                includeThinkingConfig = true
+            )
+        } catch (e: IllegalStateException) {
+            val msg = e.message.orEmpty().lowercase()
+            val retryWithoutThinking = "thinking" in msg
+            val retryDefaultModel = targetModel != DEFAULT_CUSTOM_GEMINI_MODEL &&
+                ("no longer available" in msg || "not found" in msg || "not supported" in msg || "deprecated" in msg)
+
+            when {
+                retryDefaultModel -> {
+                    Log.w(TAG, "Custom model '$targetModel' unavailable; falling back to $DEFAULT_CUSTOM_GEMINI_MODEL", e)
+                    executeGeminiRestCall(
+                        apiKey = apiKey,
+                        modelName = DEFAULT_CUSTOM_GEMINI_MODEL,
+                        prompt = prompt,
+                        turboMode = turboMode,
+                        includeThinkingConfig = true
+                    )
+                }
+                retryWithoutThinking -> {
+                    Log.w(TAG, "Model '$targetModel' rejected thinkingConfig; retrying without it", e)
+                    executeGeminiRestCall(
+                        apiKey = apiKey,
+                        modelName = targetModel,
+                        prompt = prompt,
+                        turboMode = turboMode,
+                        includeThinkingConfig = false
+                    )
+                }
+                else -> throw e
+            }
+        }
+    }
+
+    private fun executeGeminiRestCall(
+        apiKey: String,
+        modelName: String,
+        prompt: String,
+        turboMode: Boolean,
+        includeThinkingConfig: Boolean
+    ): String {
         val schemaJson = JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
@@ -359,9 +409,14 @@ class AkinatorAiEngine {
         val genConfig = JSONObject().apply {
             put("responseMimeType", "application/json")
             put("responseSchema", schemaJson)
-            put("maxOutputTokens", 1024)
-            if (modelName.contains("2.5")) {
-                put("thinkingConfig", JSONObject().put("thinkingBudget", if (turboMode) 0 else 512))
+            put("maxOutputTokens", 4096)
+            if (includeThinkingConfig) {
+                val level = when {
+                    modelName.contains("flash-lite", ignoreCase = true) -> "MINIMAL"
+                    turboMode -> "LOW"
+                    else -> "MEDIUM"
+                }
+                put("thinkingConfig", JSONObject().put("thinkingLevel", level))
             }
         }
 
@@ -388,7 +443,7 @@ class AkinatorAiEngine {
             .post(requestBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        return httpClient.newCall(request).execute().use { response ->
             val rawBody = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val msg = runCatching {
@@ -403,7 +458,19 @@ class AkinatorAiEngine {
             val parts = candidates.optJSONObject(0)
                 ?.optJSONObject("content")
                 ?.optJSONArray("parts")
-            val text = parts?.optJSONObject(0)?.optString("text").orEmpty()
+
+            val outputBuilder = StringBuilder()
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    if (!part.optBoolean("thought", false)) {
+                        outputBuilder.append(part.optString("text"))
+                    }
+                }
+            }
+            val text = outputBuilder.toString().ifBlank {
+                parts?.optJSONObject(0)?.optString("text").orEmpty()
+            }
             if (text.isBlank()) {
                 throw IllegalStateException("Gemini API returned empty content.")
             }

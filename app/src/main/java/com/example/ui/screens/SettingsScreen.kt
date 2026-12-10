@@ -74,6 +74,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.AppSettings
+import com.example.data.CUSTOM_GEMINI_MODEL_PRESETS
 import com.example.model.ApiKeyTestState
 import com.example.model.GameLanguage
 import com.example.model.HapticStrength
@@ -120,9 +121,7 @@ fun SettingsScreen(
         }
     }
 
-    val modelPresets = remember {
-        listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash")
-    }
+    val modelPresets = CUSTOM_GEMINI_MODEL_PRESETS
     val questionLimits = remember { listOf(0, 25, 35, 50) }
 
     Column(
